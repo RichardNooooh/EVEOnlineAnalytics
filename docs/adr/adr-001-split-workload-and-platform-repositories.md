@@ -1,5 +1,6 @@
 ---
-status: accepted
+status: superseded
+superseded_by: ADR-013
 date: 2026-05-22
 tags:
   - repo
@@ -11,10 +12,14 @@ amended: []
 
 # ADR-001 - Split Workload and Platform Repositories
 
+Superseded by [ADR-013](adr-013-s3-first-parquet-publication.md). This record
+describes the original split, not a requirement for current deployments. See
+the [runtime contract](../runtime_contract.md) for current requirements.
+
 ## Context
 
-This repository is now the analytics workload repository, `eve-market-analytics`.
-The companion platform repository is `homelab-data-platform`.
+This repository became the analytics workload repository,
+`eve-market-analytics`. The deployment infrastructure was kept separately.
 
 Before the split, the project mixed two related but different concerns:
 
@@ -45,7 +50,7 @@ The split should improve both presentation and boundary quality without
 reintroducing source coupling through git submodules or duplicated workload
 repositories.
 
-## Decision
+## Decision at the time
 
 Adopt and maintain the split into **two primary repositories**.
 
@@ -69,9 +74,7 @@ This repository becomes the primary portfolio artifact.
 
 ### 2. Homelab Platform Repository
 
-The reusable platform repository is `homelab-data-platform`.
-
-This repository owns:
+The separate platform repository owned:
 
 - Proxmox and OpenTofu provisioning
 - Ansible bootstrap for base OS, k3s, and supporting services
@@ -127,22 +130,6 @@ self-hosted runtime engineering.
   careful judgment to decide whether they are workload-specific or reusable.
 - Reviewers will need cross-links between repositories to understand the full
   platform-plus-workload story.
-
-## Operational Notes
-
-- Operate with exactly two repositories: `eve-market-analytics` and
-  `homelab-data-platform`.
-- Defer any cloud-target repository decision until the active two-repository
-  split is stable.
-- Preserve git history only where it is easy and does not add major migration
-  complexity.
-- Remove monorepo-relative path assumptions during the split, especially in
-  local orchestration and transform configuration.
-- Keep at least one low-friction local review path in the analytics repository.
-- During migration, some platform-oriented files may remain temporarily in this
-  repository until they are extracted into `homelab-data-platform`.
-- `infra/local/` remains in this repository for now as the local analytics
-  review and demo harness.
 
 ## Alternatives Considered
 

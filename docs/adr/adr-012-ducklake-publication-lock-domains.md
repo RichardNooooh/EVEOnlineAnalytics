@@ -1,5 +1,6 @@
 ---
-status: accepted
+status: superseded
+superseded_by: ADR-013
 date: 2026-05-31
 tags:
   - ducklake
@@ -9,6 +10,8 @@ tags:
 ---
 
 # ADR-012 - DuckLake Publication Lock Domains And Explicit Raw Bootstrap
+
+Superseded by [ADR-013](adr-013-s3-first-parquet-publication.md).
 
 ## Context
 

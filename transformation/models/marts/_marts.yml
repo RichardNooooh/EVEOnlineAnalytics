@@ -3,10 +3,8 @@ version: 2
 models:
   - name: mart_curated_daily_prices
     description: >-
-      BI-facing daily prices at (market_date, region_id, type_id) grain, materialized
-      as curated_daily_prices in curated DuckLake. Carries VWAP and derives intraday
-      range measures from daily high/low prices. dbt tests run after materialization,
-      so publication has no pre-visibility validation barrier.
+      BI-facing daily prices at (market_date, region_id, type_id) grain.
+      Carries VWAP and derives intraday range measures from daily high/low prices.
     columns:
       - name: market_date
         data_type: date
@@ -45,10 +43,8 @@ models:
         description: Dimensionless daily price range divided by VWAP, (highest - lowest) / average; null unless average > 0.
   - name: mart_curated_trade_volume
     description: >-
-      BI-facing daily trade volume at (market_date, region_id, type_id) grain,
-      materialized as curated_trade_volume in curated DuckLake. Carries traded
-      units, source order counts, and derived ISK measures. dbt tests run after
-      materialization, so publication has no pre-visibility validation barrier.
+      BI-facing daily trade volume at (market_date, region_id, type_id) grain.
+      Carries traded units, source order counts, and derived ISK measures.
     columns:
       - name: market_date
         data_type: date
@@ -84,8 +80,7 @@ models:
     description: >-
       Daily regional market facts at (market_date, region_id, type_id) grain.
       Retains all staged history columns and derives daily traded value and ISK
-      per order. Materialized in local scratch; curated marts publish selected
-      outputs to DuckLake.
+      per order. Materialized in local scratch for the two curated marts.
     columns:
       - name: market_date
         data_type: date

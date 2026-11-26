@@ -24,14 +24,10 @@ ADR-006 originally established DuckDB as the primary warehouse, with a shared wr
 
 ## Current Status
 
-This ADR is superseded by ADR-007 and refined further by ADR-008.
-
-The repository no longer treats a cluster-shared writable DuckDB file as the system of
-record. The current contract is:
-
-- DuckLake tables backed by Parquet data files are the system of record.
-- DuckDB is local or transient compute for development and single-writer batch jobs.
-- There is no cluster-shared writable `.duckdb` file.
+This ADR was superseded by ADR-007, later refined by ADR-008. The current
+contract is [ADR-013](adr-013-s3-first-parquet-publication.md): published
+Parquet is canonical, DuckDB is transient compute, and no shared writable
+`.duckdb` warehouse is used.
 
 ## Historical Rationale
 

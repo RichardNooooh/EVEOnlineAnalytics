@@ -1,45 +1,12 @@
 # Evidence App
 
-Compose-run Evidence app for read-only BI over published curated DuckLake state.
+Evidence presents daily prices and trade volume from the curated market marts.
+It is a read-only presentation layer, not a publisher or a reader of dbt
+scratch databases.
 
-## Purpose
-
-- consume published curated DuckLake tables only
-- do not read dbt scratch DuckDB work databases
-- do not write analytical state
-
-Current curated pages read:
-
-- `curated.curated_daily_prices`
-- `curated.curated_trade_volume`
-
-## Prerequisites
-
-- local reviewer stack running from `infra/local/`
-- host `dbt build` completed so curated DuckLake tables exist under repo-root `.local/data`
-- local Compose Postgres DuckLake catalog reachable as `postgres:5432` inside Compose
-
-## Local Setup
-
-```bash
-mise run airflow:up
-mise run bi:up
-```
-
-Open local app at `http://localhost:3000` in host browser. Compose serves Evidence
-from container; browser entrypoint stays local.
-
-Stop local BI service:
-
-```bash
-mise run bi:down
-```
-
-## Data Source Notes
-
-- source config lives in `sources/curated_ducklake/`
-- Evidence uses DuckDB in-process and attaches DuckLake with `read_only`
-- local source queries reuse `CURATED_DUCKLAKE_*` naming from `transformation/` through
-  Evidence `EVIDENCE_VAR__*` environment mapping in Compose
-- Compose service mounts repo-root `.local/data` read-only at `/data`
-- if curated publication is missing from the local DuckLake catalog, `mise run bi:up` fails by design
+The [price](../datasets/contracts/curated_daily_prices.md) and
+[volume](../datasets/contracts/curated_trade_volume.md) contracts describe the
+inputs. For the Parquet workflow, consumers resolve `latest` once and use both
+paths from the same manifest. The Evidence app does not yet read that manifest;
+use standalone DuckDB to inspect the Parquet outputs as described in the
+[Compose runbook](../infra/local/README.md).

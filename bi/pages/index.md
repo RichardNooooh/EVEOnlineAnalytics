@@ -44,7 +44,7 @@ limit 30
 
 # Curated Market Overview
 
-Read-only Evidence app over published curated DuckLake state.
+Daily market prices and trade volume from the curated market marts.
 
 ## Dataset Checks
 

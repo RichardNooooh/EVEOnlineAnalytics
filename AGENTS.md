@@ -20,21 +20,18 @@ engineering.
 
 ## Hard Architecture Rules
 
-- DuckLake tables backed by Parquet files are the analytical system of record.
-- TrueNAS NFS is shared RWX storage for DuckLake data files, manifests, contracts,
-  artifacts, and logs.
-- DuckLake catalog metadata is durable state. Use PostgreSQL for production-style
-  deployments; local SQLite is only for smoke tests.
-- DuckDB is local or transient analytical compute only.
-- Never create or depend on a cluster-shared writable `.duckdb` file.
-- Dataset publication is single-writer for the relevant publication scope.
-- Writers publish through DuckLake commits or merge/delete semantics and maintain
-  contracts/manifests where useful.
-- DuckDB databases used by dbt or batch jobs must live on pod scratch such as
-  `emptyDir` or node-local `ReadWriteOnce` volumes, never shared NFS.
+- Published Parquet is canonical. Default to private S3; `--local` uses the same
+  layout on the filesystem. Keep original source archives for replay.
+- DuckDB is local or transient compute. Keep work databases on job-local scratch,
+  never in shared writable storage.
+- One Airflow deployment owns canonical S3 writes. Serialize market/reference
+  ingestion and backfills with the mart build.
+- Test both marts before changing `latest`, the single manifest that publishes
+  the pair. Leave the previous pair visible on failure.
+- PostgreSQL serves Airflow metadata, not analytical storage or ingestion state.
 
 Primary architecture references: `docs/architecture.md`, `docs/data_lifecycle.md`,
-`docs/storage_layout.md`, `docs/runtime_contract.md`, ADR-007, and ADR-008.
+`docs/storage_layout.md`, `docs/runtime_contract.md`, and ADR-013.
 
 ## Scoped Guides
 
@@ -52,13 +49,13 @@ Every tool has a distinct purpose. Do not add new tools without justification.
 
 | Layer | Tool | Purpose |
 |---|---|---|
-| Extract + Publish | Python + dlt | Source-specific ingestion and dataset publication tasks orchestrated by Airflow |
-| Storage | DuckLake over Parquet files | Durable raw and curated analytical tables, contracts, catalog metadata, and shared reader state |
+| Extract + Publish | Python | Source-specific extraction, validation, and file publication |
+| Storage | Parquet on S3 or filesystem | Canonical typed inputs and curated outputs; retain originals separately |
 | Compute | DuckDB | Local dev queries, dbt work DBs, and single-writer batch compute only |
 | Transform | dbt | SQL transformations, tests, and documentation |
 | Orchestration | Airflow | DAG-based scheduling for ingestion, transforms, training, predictions, and monitoring |
-| Cloud-readiness | Snowflake + OpenTofu | Managed warehouse proof path; not steady-state runtime |
-| BI | Evidence OSS | Static market analytics and case-study reporting built from markdown and version-controlled data outputs |
+| Cloud-readiness | Snowflake | Optional on-demand warehouse proof; not a pipeline dependency |
+| BI | Evidence OSS | Static market analytics and case-study reporting from published outputs |
 | Experiment Tracking | MLflow | Training runs, parameters, metrics, model registry |
 | Model Serving | BentoML | REST API serving trained models |
 | Model Monitoring | Evidently | Data drift, prediction drift, retraining triggers |
@@ -66,8 +63,7 @@ Every tool has a distinct purpose. Do not add new tools without justification.
 
 Explicit non-goals: Airbyte, Great Expectations, DVC, PowerBI, and Tableau.
 
-> **Note:** dlt is declared but ESI ingestion is not yet implemented.
-> Current custom ingestion handles only everef.net bulk archives.
+ESI ingestion is not implemented. The ingestion workload handles Everef archives.
 
 ## Global Conventions
 
@@ -105,16 +101,10 @@ Explicit non-goals: Airbyte, Great Expectations, DVC, PowerBI, and Tableau.
   exists.
 - Update storage architecture: start with `docs/architecture.md`,
   `docs/storage_layout.md`, and ADRs before implementation.
-- Add monitoring dashboard: update analytics-side requirements here and make
-  platform runtime/dashboard changes in `homelab-data-platform`.
+- Add a monitoring dashboard: document workload metrics here. Configure
+  infrastructure monitoring in the deployment environment.
 - Diagnose errors: identify likely fixes, then validate with local evidence or online
   references when useful.
-
-## Repo Split Note
-
-- Reusable platform infrastructure lives in [`homelab-data-platform`](https://github.com/RichardNooooh/HomeLabDataPlatform).
-- In this repo, `infra/local/` remains the supported local analytics reviewer/demo
-  harness.
 
 ## Agent skills
 

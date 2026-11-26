@@ -18,6 +18,7 @@ research artifacts.
 - If an experiment validates a schema or semantic quirk, link it from relevant docs or
   contracts.
 - Do not introduce durable shared `.duckdb` files here.
+- Use published Parquet for new analytical inputs and local DuckDB for compute.
 
 ## Notebook Workflow
 

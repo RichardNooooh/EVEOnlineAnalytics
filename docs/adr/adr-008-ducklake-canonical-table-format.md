@@ -1,5 +1,6 @@
 ---
-status: accepted
+status: superseded
+superseded_by: ADR-013
 date: 2026-05-10
 tags:
   - data
@@ -12,6 +13,8 @@ amended:
 ---
 
 # ADR-008 - DuckLake as the Canonical Lakehouse Table Format
+
+Superseded by [ADR-013](adr-013-s3-first-parquet-publication.md).
 
 ## Context
 
