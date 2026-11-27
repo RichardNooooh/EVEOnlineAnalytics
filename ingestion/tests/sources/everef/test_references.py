@@ -250,6 +250,22 @@ class TestVerifyReferenceArchive:
         assert verified.source_build_time == "2026-11-26T12:28:19Z"
         assert verified.time_basis == "build_time"
 
+    def test_accepts_java_zoned_datetime_with_nanoseconds_and_zone_suffix(self, tmp_path: Path) -> None:
+        archive = tmp_path / "reference-data-2023-04-30.tar.xz"
+        archive.write_bytes(
+            make_reference_tar_xz(
+                {
+                    "types.json": json.dumps({"34": {"type_id": 34}}),
+                    "meta.json": json.dumps({"build_time": "2023-04-30T16:30:07.395889856+09:00[Asia/Tokyo]"}),
+                }
+            )
+        )
+
+        verified = verify_reference_archive(archive)
+        assert verified.members == ("meta.json", "types.json")
+        assert verified.source_build_time == "2023-04-30T07:30:07.395889Z"
+        assert verified.time_basis == "build_time"
+
     def test_accepts_partial_pre_2023_06_18_archive_without_meta_json(self, tmp_path: Path) -> None:
         archive = tmp_path / "reference-data-2023-04-29.tar.xz"
         archive.write_bytes(make_reference_tar_xz({"types.json": json.dumps({"34": {"type_id": 34}})}))

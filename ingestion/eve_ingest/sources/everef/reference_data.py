@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import lzma
+import re
 import tarfile
 import tempfile
 import threading
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 TimeBasis = Literal["build_time", "archive_date"]
 _VALID_TIME_BASES: frozenset[str] = frozenset({"build_time", "archive_date"})
+_BRACKETED_TZ_SUFFIX_RE = re.compile(r"\[[A-Za-z0-9_./+-]+\]$")
 
 
 class ReferenceArchiveValidationError(ValueError):
@@ -175,7 +177,7 @@ def _parse_canonical_iso_date(raw_value: object, *, label: str) -> str:
 def _parse_iso_utc_timestamp(raw_value: object, *, field_name: str) -> str:
     if not isinstance(raw_value, str) or not raw_value.strip():
         raise ReferenceArchiveValidationError(f"{field_name} must be a non-empty ISO-8601 UTC timestamp")
-    text = raw_value.strip()
+    text = _BRACKETED_TZ_SUFFIX_RE.sub("", raw_value.strip())
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError as exc:
