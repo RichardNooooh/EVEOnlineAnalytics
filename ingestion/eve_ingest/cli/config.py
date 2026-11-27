@@ -44,10 +44,10 @@ class StorageCliConfig:
 
 @dataclass(frozen=True)
 class EverefMarketHistoryCliConfig:
-    start_date: date
-    end_date: date
     storage: StorageCliConfig
     everef_base_url: str
+    start_date: date | None = None
+    end_date: date | None = None
     http_timeout_seconds: float = 30.0
     http_max_retries: int = 3
 

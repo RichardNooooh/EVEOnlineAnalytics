@@ -75,6 +75,39 @@ def test_market_history_local_mode_ignores_s3_env_and_needs_no_bucket(monkeypatc
     assert config.storage.s3_bucket is None
 
 
+def test_market_history_omits_date_bounds_for_full_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(["everef", "market-history", "--local"])
+    config = build_everef_market_history_config(args)
+
+    assert config.start_date is None
+    assert config.end_date is None
+    assert config.storage.local is True
+
+
+def test_market_history_blank_date_bounds_treated_as_full_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "everef",
+            "market-history",
+            "--start-date",
+            "",
+            "--end-date",
+            "",
+            "--local",
+        ]
+    )
+    config = build_everef_market_history_config(args)
+
+    assert config.start_date is None
+    assert config.end_date is None
+
+
 @pytest.mark.parametrize(
     ("argv", "error_message"),
     [
@@ -88,6 +121,38 @@ def test_market_history_local_mode_ignores_s3_env_and_needs_no_bucket(monkeypatc
                 "2025-01-31",
             ],
             "S3 mode requires --s3-bucket or EVE_MARKET_S3_BUCKET",
+        ),
+        (
+            [
+                "everef",
+                "market-history",
+                "--start-date",
+                "2025-01-01",
+                "--local",
+            ],
+            "Provide both --start-date and --end-date",
+        ),
+        (
+            [
+                "everef",
+                "market-history",
+                "--end-date",
+                "2025-01-31",
+                "--local",
+            ],
+            "Provide both --start-date and --end-date",
+        ),
+        (
+            [
+                "everef",
+                "market-history",
+                "--start-date",
+                "2025-01-01",
+                "--end-date",
+                "",
+                "--local",
+            ],
+            "Provide both --start-date and --end-date",
         ),
         (
             [
@@ -337,6 +402,16 @@ def test_legacy_everef_orders_validation_errors(argv: list[str], error_message: 
                 "--local",
             ],
             "start_date must be on or before end_date",
+        ),
+        (
+            [
+                "everef",
+                "market-history",
+                "--start-date",
+                "2025-01-01",
+                "--local",
+            ],
+            "Provide both --start-date and --end-date",
         ),
         (
             [

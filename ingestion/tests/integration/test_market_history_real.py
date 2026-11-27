@@ -172,6 +172,111 @@ def test_cli_local_backfill_and_standalone_duckdb_read(
     ]
 
 
+@pytest.mark.real_duckdb
+def test_cli_local_unbounded_refresh_handles_growth_and_rejects_shrink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for env_var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "missing-aws-creds"))
+
+    pre_min = bz2.compress(
+        b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\n"
+        b"1.0,2022-05-31,1.0,1.0,1,1,2022-06-01T00:00:00Z,10000002,34\n"
+    )
+    min_day = bz2.compress(
+        b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\n"
+        b"5.0,2022-06-01,5.5,4.5,2,10,2022-06-02T00:00:00Z,10000002,34\n"
+    )
+    day1_v1 = bz2.compress(
+        b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\n"
+        b"9.99,2026-01-01,10.50,9.50,1,24,2026-01-02T11:01:55Z,10000002,34\n"
+        b"50.0,2026-01-01,55.0,45.0,3,100,2026-01-02T11:01:55Z,10000043,35\n"
+    )
+    day1_v2 = bz2.compress(
+        b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\n"
+        b"9.99,2026-01-01,10.50,9.50,1,24,2026-01-02T11:01:55Z,10000002,34\n"
+        b"50.0,2026-01-01,55.0,45.0,3,100,2026-01-02T11:01:55Z,10000043,35\n"
+        b"75.0,2026-01-01,80.0,70.0,4,200,2026-01-03T11:01:55Z,10000032,36\n"
+    )
+    day1_shrunk = bz2.compress(
+        b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\n"
+        b"9.99,2026-01-01,10.50,9.50,1,24,2026-01-04T11:01:55Z,10000002,34\n"
+    )
+    day3 = bz2.compress(
+        b"average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id\n"
+        b"10.25,2026-01-03,11.00,9.75,2,48,2026-01-04T11:01:55Z,10000002,34\n"
+    )
+
+    totals = {"2022-05-31": 1, "2022-06-01": 1, "2026-01-01": 2, "2026-01-03": 1}
+    archives = {
+        "/market-history/2022/market-history-2022-05-31.csv.bz2": pre_min,
+        "/market-history/2022/market-history-2022-06-01.csv.bz2": min_day,
+        "/market-history/2026/market-history-2026-01-01.csv.bz2": day1_v1,
+        "/market-history/2026/market-history-2026-01-03.csv.bz2": day3,
+    }
+    data_root = tmp_path / "local-unbounded"
+
+    with _LocalFixtureServer(totals=totals, archives=archives) as server:
+        argv = [
+            "everef",
+            "market-history",
+            "--local",
+            "--data-root",
+            str(data_root),
+            "--everef-base-url",
+            server.base_url,
+        ]
+        assert main(argv) == 0
+        assert not (data_root / market_history_original_key(date(2022, 5, 31))).exists()
+        assert json.loads((data_root / MARKET_HISTORY_ACCEPTED_COUNTS_KEY).read_text(encoding="utf-8")) == {
+            "2022-06-01": 1,
+            "2026-01-01": 2,
+            "2026-01-03": 1,
+        }
+
+        # Partial growth: totals advertises 4, archive grows to 3.
+        server.totals["2026-01-01"] = 4
+        server.archives["/market-history/2026/market-history-2026-01-01.csv.bz2"] = day1_v2
+        assert main(argv) == 0
+        assert json.loads((data_root / MARKET_HISTORY_ACCEPTED_COUNTS_KEY).read_text(encoding="utf-8")) == {
+            "2022-06-01": 1,
+            "2026-01-01": 3,
+            "2026-01-03": 1,
+        }
+
+        # Shrink attempt: totals advertises 5, archive shrinks to 1 -> fails with exit 1 and preserves 3 rows.
+        server.totals["2026-01-01"] = 5
+        server.archives["/market-history/2026/market-history-2026-01-01.csv.bz2"] = day1_shrunk
+        assert main(argv) == 1
+        assert json.loads((data_root / MARKET_HISTORY_ACCEPTED_COUNTS_KEY).read_text(encoding="utf-8")) == {
+            "2022-06-01": 1,
+            "2026-01-01": 3,
+            "2026-01-03": 1,
+        }
+
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"""
+            SELECT date, region_id, type_id
+            FROM read_parquet('{data_root}/typed/everef/market-history/*.parquet')
+            ORDER BY date, region_id, type_id
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert rows == [
+        (date(2022, 6, 1), 10000002, 34),
+        (date(2026, 1, 1), 10000002, 34),
+        (date(2026, 1, 1), 10000032, 36),
+        (date(2026, 1, 1), 10000043, 35),
+        (date(2026, 1, 3), 10000002, 34),
+    ]
+
+
 @pytest.mark.integration
 def test_cli_seaweedfs_s3_backfill_and_duckdb_read(
     tmp_path: Path,

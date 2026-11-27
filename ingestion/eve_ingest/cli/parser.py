@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
         "market-history",
         help="Ingest daily market history CSV archives to Parquet.",
         parents=[
-            shared_parents["date_range"],
+            shared_parents["optional_date_range"],
             shared_parents["parquet_storage"],
             shared_parents["everef_http"],
         ],
@@ -210,6 +210,18 @@ def _build_shared_parents() -> dict[str, argparse.ArgumentParser]:
         "--end-date",
         required=True,
         help="Inclusive YYYY-MM-DD date.",
+    )
+
+    optional_date_range_parent = argparse.ArgumentParser(add_help=False)
+    optional_date_range_parent.add_argument(
+        "--start-date",
+        default=None,
+        help="Optional inclusive YYYY-MM-DD start date (pair with --end-date; omit both for full refresh from 2022-06-01).",
+    )
+    optional_date_range_parent.add_argument(
+        "--end-date",
+        default=None,
+        help="Optional inclusive YYYY-MM-DD end date (pair with --start-date; omit both for full refresh from 2022-06-01).",
     )
 
     runtime_parent = argparse.ArgumentParser(add_help=False)
@@ -317,6 +329,7 @@ def _build_shared_parents() -> dict[str, argparse.ArgumentParser]:
 
     return {
         "date_range": date_range_parent,
+        "optional_date_range": optional_date_range_parent,
         "runtime": runtime_parent,
         "ducklake": ducklake_parent,
         "parquet_storage": parquet_storage_parent,

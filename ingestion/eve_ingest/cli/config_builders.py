@@ -59,9 +59,20 @@ def build_storage_config(args: argparse.Namespace) -> StorageCliConfig:
 
 
 def build_everef_market_history_config(args: argparse.Namespace) -> EverefMarketHistoryCliConfig:
-    start_date = parse_iso_date(args.start_date, field_name="start_date")
-    end_date = parse_iso_date(args.end_date, field_name="end_date")
-    if start_date > end_date:
+    raw_start = getattr(args, "start_date", None)
+    raw_end = getattr(args, "end_date", None)
+    start_str = str(raw_start).strip() if raw_start is not None else ""
+    end_str = str(raw_end).strip() if raw_end is not None else ""
+
+    if bool(start_str) != bool(end_str):
+        raise ValueError(
+            "Provide both --start-date and --end-date for a bounded backfill, "
+            "or omit both for a full refresh from 2022-06-01"
+        )
+
+    start_date = parse_iso_date(start_str, field_name="start_date") if start_str else None
+    end_date = parse_iso_date(end_str, field_name="end_date") if end_str else None
+    if start_date is not None and end_date is not None and start_date > end_date:
         raise ValueError("start_date must be on or before end_date")
 
     raw_base_url = getattr(args, "everef_base_url", None)
