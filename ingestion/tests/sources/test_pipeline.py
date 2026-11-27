@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
-from threading import Barrier, Lock, Thread
+from threading import Barrier, Lock, Thread, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -874,6 +874,7 @@ def _shared_pubtrack_and_store(
     )
     selected = Barrier(2)
     pubtrack_lock = Lock()
+    pre_lock_checked_threads: set[int] = set()
     published_versions: set[tuple[str, str]] = set()
     pubtrack_calls: list[list[AcquiredRawObject]] = []
 
@@ -884,7 +885,16 @@ def _shared_pubtrack_and_store(
 
         def filter_unpublished(self, results: list[AcquiredRawObject]) -> list[AcquiredRawObject]:
             published = self.filter_published(results)
-            return [r for r in results if (r.raw_object.ref.identity_hash, r.version.sha256) not in published]
+            unpublished = [r for r in results if (r.raw_object.ref.identity_hash, r.version.sha256) not in published]
+            thread_id = get_ident()
+            is_pre_lock_check = False
+            with pubtrack_lock:
+                if thread_id not in pre_lock_checked_threads:
+                    pre_lock_checked_threads.add(thread_id)
+                    is_pre_lock_check = True
+            if is_pre_lock_check:
+                selected.wait(timeout=5)
+            return unpublished
 
         def mark_published_many(
             self,
