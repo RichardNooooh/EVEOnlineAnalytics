@@ -383,7 +383,7 @@ class TestAcquireReferenceArchives:
             ref_logger.removeHandler(caplog.handler)
 
         storage = LocalFilesystemStorage(data_root)
-        assert storage.read_bytes(reference_original_key(expected_hash)) == payload
+        assert storage.read_bytes(reference_original_key(date(2026, 11, 26))) == payload
 
         raw_index = json.loads((data_root / REFERENCE_ARCHIVES_INDEX_KEY).read_text(encoding="utf-8"))
         assert raw_index == {
@@ -420,41 +420,49 @@ class TestAcquireReferenceArchives:
             first = acquire_reference_archives(storage=storage, client=client)
             assert first.retained_archives == {"2026-11-26": expected_hash}
 
-            # Remove stored original; second run must detect missing blob and restore it.
-            storage.resolve_path(reference_original_key(expected_hash)).unlink()
+            # Remove stored original; second run must detect missing file and restore it.
+            storage.resolve_path(reference_original_key(date(2026, 11, 26))).unlink()
             server.requested_paths.clear()
             second = acquire_reference_archives(storage=storage, client=client)
 
         assert second.skipped_archives == []
         assert second.retained_archives == {"2026-11-26": expected_hash}
-        assert storage.read_bytes(reference_original_key(expected_hash)) == payload
+        assert storage.read_bytes(reference_original_key(date(2026, 11, 26))) == payload
 
-    def test_history_mode_retains_partial_extracts_deduplicates_bytes_and_leaves_gaps_unfilled(
+    def test_history_mode_retains_partial_extracts_by_date_and_leaves_gaps_unfilled(
         self,
         tmp_path: Path,
     ) -> None:
         partial_2023 = make_reference_tar_xz({"types.json": json.dumps({"34": {"type_id": 34}})})
-        full_identical = make_reference_tar_xz(
+        full_a = make_reference_tar_xz(
             {
                 "types.json": json.dumps({"34": {"type_id": 34}}),
                 "blueprints.json": json.dumps({"687": {"blueprint_type_id": 687}}),
                 "meta.json": json.dumps({"build_time": "2024-01-10T08:00:00Z"}),
             }
         )
+        full_b = make_reference_tar_xz(
+            {
+                "types.json": json.dumps({"34": {"type_id": 34}}),
+                "blueprints.json": json.dumps({"687": {"blueprint_type_id": 687}}),
+                "meta.json": json.dumps({"build_time": "2024-01-12T08:00:00Z"}),
+            }
+        )
         hash_partial = hashlib.sha256(partial_2023).hexdigest()
-        hash_full = hashlib.sha256(full_identical).hexdigest()
+        hash_a = hashlib.sha256(full_a).hexdigest()
+        hash_b = hashlib.sha256(full_b).hexdigest()
 
         year_files = {
             2023: [_index_file_entry(2023, "2023-04-29", partial_2023, etag="etag-2023-04-29")],
             2024: [
-                _index_file_entry(2024, "2024-01-10", full_identical, etag="etag-2024-01-10"),
-                _index_file_entry(2024, "2024-01-12", full_identical, etag="etag-2024-01-12"),
+                _index_file_entry(2024, "2024-01-10", full_a, etag="etag-2024-01-10"),
+                _index_file_entry(2024, "2024-01-12", full_b, etag="etag-2024-01-12"),
             ],
         }
         archives = {
             "/reference-data/history/2023/reference-data-2023-04-29.tar.xz": partial_2023,
-            "/reference-data/history/2024/reference-data-2024-01-10.tar.xz": full_identical,
-            "/reference-data/history/2024/reference-data-2024-01-12.tar.xz": full_identical,
+            "/reference-data/history/2024/reference-data-2024-01-10.tar.xz": full_a,
+            "/reference-data/history/2024/reference-data-2024-01-12.tar.xz": full_b,
         }
 
         data_root = tmp_path / "data"
@@ -474,14 +482,13 @@ class TestAcquireReferenceArchives:
         assert summary.failed_archives == {}
         assert summary.retained_archives == {
             "2023-04-29": hash_partial,
-            "2024-01-10": hash_full,
-            "2024-01-12": hash_full,
+            "2024-01-10": hash_a,
+            "2024-01-12": hash_b,
         }
-        assert summary.deduplicated_archives == ["2024-01-12"]
 
         originals_dir = data_root / "originals/everef/reference-data"
         stored_files = sorted(p.name for p in originals_dir.iterdir())
-        assert stored_files == sorted([f"{hash_partial}.tar.xz", f"{hash_full}.tar.xz"])
+        assert stored_files == ["2023-04-29.tar.xz", "2024-01-10.tar.xz", "2024-01-12.tar.xz"]
 
         loaded = load_reference_archives_index(storage)
         assert sorted(loaded.keys()) == ["2023-04-29", "2024-01-10", "2024-01-12"]
@@ -491,13 +498,11 @@ class TestAcquireReferenceArchives:
         assert loaded["2023-04-29"].source_build_time is None
         assert loaded["2024-01-10"].time_basis == "build_time"
         assert loaded["2024-01-10"].source_build_time == "2024-01-10T08:00:00Z"
-        assert loaded["2024-01-12"].extract_hash == hash_full
+        assert loaded["2024-01-12"].extract_hash == hash_b
 
     def test_corrupt_archive_fails_without_writing_and_continues_remaining_dates(self, tmp_path: Path) -> None:
         good_payload = make_reference_tar_xz({"types.json": "{}"})
-        good_hash = hashlib.sha256(good_payload).hexdigest()
         corrupt_payload = b"not-a-valid-tar-xz"
-        corrupt_hash = hashlib.sha256(corrupt_payload).hexdigest()
 
         year_files = {
             2024: [
@@ -524,8 +529,8 @@ class TestAcquireReferenceArchives:
 
         assert exit_code == 1
         storage = LocalFilesystemStorage(data_root)
-        assert not storage.exists(reference_original_key(corrupt_hash))
-        assert storage.exists(reference_original_key(good_hash))
+        assert not storage.exists(reference_original_key(date(2024, 2, 1)))
+        assert storage.exists(reference_original_key(date(2024, 2, 2)))
         index = load_reference_archives_index(storage)
         assert sorted(index.keys()) == ["2024-02-02"]
 
@@ -551,13 +556,14 @@ class TestAcquireReferenceArchives:
         assert not storage.exists(REFERENCE_ARCHIVES_INDEX_KEY)
         assert load_reference_archives_index(storage) == {}
 
-    def test_download_workers_concurrency_serializes_index_and_deduplicates_originals(self, tmp_path: Path) -> None:
+    def test_download_workers_concurrency_serializes_index_updates(self, tmp_path: Path) -> None:
         a1 = make_reference_tar_xz({"types.json": json.dumps({"1": {"type_id": 1}})})
         a2 = make_reference_tar_xz({"types.json": json.dumps({"2": {"type_id": 2}})})
-        a3 = a2  # duplicate bytes across two dates
+        a3 = make_reference_tar_xz({"types.json": json.dumps({"3": {"type_id": 3}})})
 
         h1 = hashlib.sha256(a1).hexdigest()
         h2 = hashlib.sha256(a2).hexdigest()
+        h3 = hashlib.sha256(a3).hexdigest()
 
         year_files = {
             2024: [
@@ -590,13 +596,11 @@ class TestAcquireReferenceArchives:
         assert summary.retained_archives == {
             "2024-03-01": h1,
             "2024-03-02": h2,
-            "2024-03-03": h2,
+            "2024-03-03": h3,
         }
-        assert len(summary.deduplicated_archives) == 1
-        assert summary.deduplicated_archives[0] in {"2024-03-02", "2024-03-03"}
 
         originals = sorted(p.name for p in (data_root / "originals/everef/reference-data").iterdir())
-        assert originals == sorted([f"{h1}.tar.xz", f"{h2}.tar.xz"])
+        assert originals == ["2024-03-01.tar.xz", "2024-03-02.tar.xz", "2024-03-03.tar.xz"]
         assert sorted(load_reference_archives_index(storage).keys()) == [
             "2024-03-01",
             "2024-03-02",

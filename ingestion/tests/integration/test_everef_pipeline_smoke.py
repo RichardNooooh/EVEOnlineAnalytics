@@ -310,7 +310,7 @@ def test_references_pipeline_smoke(tmp_path: Path) -> None:
         )
         assert reference_data.run_pipeline(config) == 0
 
-    assert (data_root / reference_original_key(expected_hash)).read_bytes() == payload
+    assert (data_root / reference_original_key(date(2026, 11, 26))).read_bytes() == payload
     index = json.loads((data_root / REFERENCE_ARCHIVES_INDEX_KEY).read_text(encoding="utf-8"))
     assert index["archives"]["2026-11-26"]["extract_hash"] == expected_hash
     assert index["archives"]["2026-11-26"]["members"] == ["market_groups.json", "types.json"]

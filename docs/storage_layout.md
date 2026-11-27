@@ -8,7 +8,7 @@ S3 failure.
 
 | Area | Retained files | Identity and replacement |
 |---|---|---|
-| Compressed originals | Everef market archives (`originals/everef/market-history/{YYYY-MM-DD}.csv.bz2`), content-addressed reference extracts (`originals/everef/reference-data/{sha256}.tar.xz`), and order snapshots when ingested manually | One current market original per market date; one original per distinct reference SHA-256 hash; one order original per snapshot within its source |
+| Compressed originals | Everef market archives (`originals/everef/market-history/{YYYY-MM-DD}.csv.bz2`), dated reference extracts (`originals/everef/reference-data/{YYYY-MM-DD}.tar.xz`), and order snapshots when ingested manually | One current market original per market date; one dated reference original per archive date (SHA-256 recorded in `archives.json`); one order original per snapshot within its source |
 | Typed market inputs | One Parquet file per market date (`typed/everef/market-history/{YYYY-MM-DD}.parquet`), across all regions | Replace the whole validated date, not individual rows |
 | Typed reference inputs | Latest reference dimensions and historical manufacturing and publication-status Parquet (projections follow historical archive exploration) | Keep historical partitions by extract identity; select a whole extract when joining historical data |
 | Typed order inputs | Parquet for each manually ingested snapshot | Separate Everef and Fuzzwork datasets; replay does not append duplicates |

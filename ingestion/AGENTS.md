@@ -26,12 +26,13 @@ rules, `../docs/storage_layout.md` for durable state, and
   `reference-data-latest.tar.xz`), skipping re-download when that archive date
   and `etag` are already retained. Backfill all available dated extracts from
   `2023-04-29` onward, retaining pre-`2023-06-18` partial extracts rather than
-  skipping them. Deduplicate compressed originals by SHA-256 under
-  `originals/everef/reference-data/{sha256}.tar.xz` and index archive metadata
-  (`extract_hash`, `etag`, `size`, `source_build_time` vs `archive_date`
-  `time_basis`, members) in `state/everef/reference-data/archives.json` only
-  after durable storage. Keep fetch events in Airflow logs. Typed reference
-  Parquet projections follow historical archive exploration.
+  skipping them. Store compressed originals by archive date under
+  `originals/everef/reference-data/{YYYY-MM-DD}.tar.xz` and index archive
+  metadata (`extract_hash`, `etag`, `size`, `source_build_time` vs
+  `archive_date` `time_basis`, members) in
+  `state/everef/reference-data/archives.json` only after durable storage. Keep
+  fetch events in Airflow logs. Typed reference Parquet projections follow
+  historical archive exploration.
 - **Order snapshots:** Everef market orders and Fuzzwork order sets are
   separate manual jobs. Preserve observations by snapshot; replay must not
   duplicate the same snapshot's rows.

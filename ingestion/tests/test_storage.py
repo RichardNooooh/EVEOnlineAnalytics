@@ -60,29 +60,13 @@ def test_market_history_layout_keys() -> None:
 
 
 def test_reference_layout_keys() -> None:
-    digest = "0123456789abcdef" * 4
+    from datetime import date
+
+    d = date(2023, 4, 29)
     assert REFERENCE_ARCHIVES_INDEX_KEY == "state/everef/reference-data/archives.json"
-    assert reference_original_key(digest) == f"originals/everef/reference-data/{digest}.tar.xz"
+    assert reference_original_key(d) == "originals/everef/reference-data/2023-04-29.tar.xz"
     assert normalize_storage_key(REFERENCE_ARCHIVES_INDEX_KEY) == REFERENCE_ARCHIVES_INDEX_KEY
-    assert normalize_storage_key(reference_original_key(digest)) == f"originals/everef/reference-data/{digest}.tar.xz"
-
-
-@pytest.mark.parametrize(
-    "invalid_hash",
-    [
-        "",
-        "abc123",
-        "A" * 64,
-        "g" * 64,
-        "0" * 63,
-        "0" * 65,
-        "../" + "a" * 61,
-        "a" * 32 + "/" + "b" * 31,
-    ],
-)
-def test_reference_original_key_rejects_invalid_hash(invalid_hash: str) -> None:
-    with pytest.raises(ValueError, match="lowercase 64-character SHA-256"):
-        reference_original_key(invalid_hash)
+    assert normalize_storage_key(reference_original_key(d)) == "originals/everef/reference-data/2023-04-29.tar.xz"
 
 
 class TestLocalFilesystemStorage:

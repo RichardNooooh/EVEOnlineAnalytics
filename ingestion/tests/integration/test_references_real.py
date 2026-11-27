@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 import boto3
@@ -148,10 +149,11 @@ def test_cli_local_reference_acquisition_history_and_latest_resume(
             "/reference-data/history/2026/index.json",
         ]
 
-    assert (data_root / reference_original_key(hashes["2023-04-29"])).is_file()
-    assert (data_root / reference_original_key(hashes["2026-11-26"])).is_file()
+    assert (data_root / reference_original_key(date(2023, 4, 29))).is_file()
+    assert (data_root / reference_original_key(date(2026, 11, 25))).is_file()
+    assert (data_root / reference_original_key(date(2026, 11, 26))).is_file()
     stored_originals = sorted(p.name for p in (data_root / "originals/everef/reference-data").iterdir())
-    assert len(stored_originals) == 2
+    assert stored_originals == ["2023-04-29.tar.xz", "2026-11-25.tar.xz", "2026-11-26.tar.xz"]
 
     index = json.loads((data_root / REFERENCE_ARCHIVES_INDEX_KEY).read_text(encoding="utf-8"))
     assert sorted(index["archives"].keys()) == ["2023-04-29", "2026-11-25", "2026-11-26"]
@@ -250,8 +252,9 @@ def test_cli_seaweedfs_s3_reference_acquisition_and_no_local_fallback(
         keys = sorted(obj["Key"] for obj in listed.get("Contents", []))
         assert keys == sorted(
             [
-                f"{prefix}/{reference_original_key(hashes['2023-04-29'])}",
-                f"{prefix}/{reference_original_key(hashes['2026-11-26'])}",
+                f"{prefix}/{reference_original_key(date(2023, 4, 29))}",
+                f"{prefix}/{reference_original_key(date(2026, 11, 25))}",
+                f"{prefix}/{reference_original_key(date(2026, 11, 26))}",
                 f"{prefix}/{REFERENCE_ARCHIVES_INDEX_KEY}",
             ]
         )

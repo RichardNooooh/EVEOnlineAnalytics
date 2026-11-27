@@ -67,8 +67,8 @@ concurrency rules:
   `backfill_references` with `start_date=2023-04-29` and blank `end_date` (or
   run `eve-ingest everef references --history --start-date 2023-04-29 --local --data-root .local/data`).
   This retains all available dated archives—including pre-`2023-06-18` partial
-  extracts—deduplicated by SHA-256 under
-  `originals/everef/reference-data/{sha256}.tar.xz` and indexed in
+  extracts—at `originals/everef/reference-data/{YYYY-MM-DD}.tar.xz` and indexes
+  metadata (including SHA-256 `extract_hash`) in
   `state/everef/reference-data/archives.json`.
 - **Parallel backfills:** Because `backfill_market_history` and
   `backfill_references` each take `pool_slots=1` in the 2-slot

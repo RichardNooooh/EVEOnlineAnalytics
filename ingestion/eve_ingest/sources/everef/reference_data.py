@@ -6,7 +6,6 @@ import lzma
 import re
 import tarfile
 import tempfile
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -35,6 +34,7 @@ logger = logging.getLogger(__name__)
 TimeBasis = Literal["build_time", "archive_date"]
 _VALID_TIME_BASES: frozenset[str] = frozenset({"build_time", "archive_date"})
 _BRACKETED_TZ_SUFFIX_RE = re.compile(r"\[[A-Za-z0-9_./+-]+\]$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ReferenceArchiveValidationError(ValueError):
@@ -76,9 +76,8 @@ class ReferenceArchiveIndexEntry:
         parsed_key = _parse_canonical_iso_date(date_key, label="archives.json date key")
 
         extract_hash = raw.get("extract_hash")
-        if not isinstance(extract_hash, str):
+        if not isinstance(extract_hash, str) or _SHA256_HEX_RE.fullmatch(extract_hash) is None:
             raise ValueError(f"archives.json entry {date_key} has invalid extract_hash: {extract_hash!r}")
-        reference_original_key(extract_hash)
 
         filename = raw.get("filename")
         if not isinstance(filename, str) or not filename.strip():
@@ -135,7 +134,6 @@ class ReferenceAcquisitionSummary:
     discovered_archives: int = 0
     skipped_archives: list[str] = field(default_factory=list)
     retained_archives: dict[str, str] = field(default_factory=dict)
-    deduplicated_archives: list[str] = field(default_factory=list)
     failed_archives: dict[str, str] = field(default_factory=dict)
 
 
@@ -143,23 +141,6 @@ class ReferenceAcquisitionSummary:
 class _AcquiredArchiveResult:
     index_entry: ReferenceArchiveIndexEntry
     fetched_at: datetime
-    deduplicated: bool
-
-
-class _HashLockPool:
-    """Per-SHA-256 lock registry so concurrent workers do not upload duplicate identical blobs."""
-
-    def __init__(self) -> None:
-        self._guard = threading.Lock()
-        self._locks: dict[str, threading.Lock] = {}
-
-    def lock_for(self, extract_hash: str) -> threading.Lock:
-        with self._guard:
-            lock = self._locks.get(extract_hash)
-            if lock is None:
-                lock = threading.Lock()
-                self._locks[extract_hash] = lock
-            return lock
 
 
 def _parse_canonical_iso_date(raw_value: object, *, label: str) -> str:
@@ -339,7 +320,7 @@ def acquire_reference_archives(
             existing is not None
             and entry.etag is not None
             and existing.etag == entry.etag
-            and storage.exists(reference_original_key(existing.extract_hash))
+            and storage.exists(reference_original_key(entry.archive_date))
         ):
             logger.info(
                 "Skipping already retained reference archive archive_date=%s extract_hash=%s etag=%s",
@@ -351,8 +332,6 @@ def acquire_reference_archives(
             continue
         to_fetch.append(entry)
 
-    hash_locks = _HashLockPool()
-
     def _record_result(entry: DatedReferenceArchive, result: _AcquiredArchiveResult) -> None:
         date_str = entry.archive_date.isoformat()
         next_archives = dict(archives)
@@ -360,12 +339,10 @@ def acquire_reference_archives(
         save_reference_archives_index(storage, next_archives)
         archives[date_str] = result.index_entry
         summary.retained_archives[date_str] = result.index_entry.extract_hash
-        if result.deduplicated:
-            summary.deduplicated_archives.append(date_str)
 
         logger.info(
             "Retained reference archive archive_date=%s fetched_at=%s extract_hash=%s time_basis=%s "
-            "source_build_time=%s member_count=%d bytes=%d deduplicated=%s",
+            "source_build_time=%s member_count=%d bytes=%d",
             date_str,
             result.fetched_at.isoformat().replace("+00:00", "Z"),
             result.index_entry.extract_hash,
@@ -373,7 +350,6 @@ def acquire_reference_archives(
             result.index_entry.source_build_time,
             len(result.index_entry.members),
             result.index_entry.size,
-            result.deduplicated,
         )
 
     if download_workers == 1 or len(to_fetch) <= 1:
@@ -384,7 +360,6 @@ def acquire_reference_archives(
                     entry=entry,
                     storage=storage,
                     client=client,
-                    hash_locks=hash_locks,
                     scratch_root=scratch_root,
                 )
                 _record_result(entry, result)
@@ -399,7 +374,6 @@ def acquire_reference_archives(
                     entry=entry,
                     storage=storage,
                     client=client,
-                    hash_locks=hash_locks,
                     scratch_root=scratch_root,
                 ): entry
                 for entry in to_fetch
@@ -415,13 +389,12 @@ def acquire_reference_archives(
                     summary.failed_archives[date_str] = str(exc)
 
     logger.info(
-        "Reference archive acquisition summary storage=%s history=%s discovered=%d skipped=%d retained=%d deduplicated=%d failed=%d",
+        "Reference archive acquisition summary storage=%s history=%s discovered=%d skipped=%d retained=%d failed=%d",
         storage.describe(),
         history,
         summary.discovered_archives,
         len(summary.skipped_archives),
         len(summary.retained_archives),
-        len(summary.deduplicated_archives),
         len(summary.failed_archives),
     )
     return summary
@@ -432,7 +405,6 @@ def _acquire_single_archive(
     entry: DatedReferenceArchive,
     storage: StorageBackend,
     client: EverefReferenceClient,
-    hash_locks: _HashLockPool,
     scratch_root: Path | None,
 ) -> _AcquiredArchiveResult:
     date_str = entry.archive_date.isoformat()
@@ -446,11 +418,8 @@ def _acquire_single_archive(
         downloaded = client.download_archive(entry, archive_path)
         verified = verify_reference_archive(archive_path)
 
-        original_key = reference_original_key(downloaded.sha256)
-        with hash_locks.lock_for(downloaded.sha256):
-            deduplicated = storage.exists(original_key)
-            if not deduplicated:
-                storage.write_file(original_key, archive_path)
+        original_key = reference_original_key(entry.archive_date)
+        storage.write_file(original_key, archive_path)
 
         index_entry = ReferenceArchiveIndexEntry(
             extract_hash=downloaded.sha256,
@@ -465,7 +434,6 @@ def _acquire_single_archive(
         return _AcquiredArchiveResult(
             index_entry=index_entry,
             fetched_at=downloaded.fetched_at,
-            deduplicated=deduplicated,
         )
 
 

@@ -47,8 +47,8 @@ contract; it would not detect same-count edits. See the
   JSON index (empirically byte-identical in `etag`, `size`, and `last_modified`
   to `reference-data-latest.tar.xz`). Skip re-downloading when that archive date
   and `etag` are already retained in `state/everef/reference-data/archives.json`
-  and the content-addressed `.tar.xz` exists. Log fetch events and hashes in
-  Airflow logs rather than maintaining a durable fetch ledger.
+  and the dated `.tar.xz` exists. Log fetch events and hashes in Airflow logs
+  rather than maintaining a durable fetch ledger.
 - Backfill available dated unified reference extracts from **2023-04-29**
   onward, retaining pre-**2023-06-18** partial extracts (which lack
   `blueprints.json`, and before `2023-05-29` also lack `groups.json`, with
@@ -59,12 +59,15 @@ contract; it would not detect same-count edits. See the
   daily observation; leave upstream gaps unfilled and do not ingest older CCP
   SDEs as part of this history.
 - Verify each archive in job-local scratch before writing. Retain one compressed
-  original per distinct SHA-256 content hash
-  (`originals/everef/reference-data/{sha256}.tar.xz`) and update
-  `state/everef/reference-data/archives.json` only after the original is durably
-  stored. Typed reference dimension and historical manufacturing/publication-status
-  Parquet projections follow exploration of the retained archives and remain
-  aligned to whole extract identities when published.
+  original per dated archive
+  (`originals/everef/reference-data/{YYYY-MM-DD}.tar.xz`) — because `meta.json`
+  embeds a per-build timestamp, outer `.tar.xz` hashes are unique per build even
+  when member data is unchanged — and update
+  `state/everef/reference-data/archives.json` (which records each archive's
+  SHA-256 `extract_hash`) only after the original is durably stored. Typed
+  reference dimension and historical manufacturing/publication-status Parquet
+  projections follow exploration of the retained archives and remain aligned to
+  whole extract identities when published.
 - Keep `source_build_time` from `meta.json` when present
   (`time_basis = "build_time"`). When `meta.json` or `build_time` is absent,
   record the dated vendor archive label (`archive_date`,
