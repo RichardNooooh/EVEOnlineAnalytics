@@ -24,13 +24,29 @@ from eve_ingest.publication.results import PublishResult
 from eve_ingest.publication.runner import run_dataset_pipeline
 from eve_ingest.publication.service import PublicationService
 from eve_ingest.publication.source_prep import SourcePreparationContext
+from eve_ingest.publication.specs import (
+    DatasetPublisherSpec,
+    ReplaceAuthoritativePartition,
+    SourceDateScope,
+)
 from eve_ingest.raw_objects import AcquiredRawObject, RawObjectRequest, UpdateMode
 from eve_ingest.raw_objects.ledger.models import CurrentRawObjectState, PublicationContext
 from eve_ingest.sources.everef.fuzzwork_orders import PUBLISHER_SPEC as FUZZWORK_ORDERS_SPEC
-from eve_ingest.sources.everef.market_history import PUBLISHER_SPEC as MARKET_HISTORY_SPEC
 from eve_ingest.sources.everef.market_orders import PUBLISHER_SPEC as MARKET_ORDERS_SPEC
 from eve_ingest.sources.everef.reference_data import PUBLISHER_SPEC as REFERENCES_SPEC
 from tests.sources.everef.conftest import make_cache_result, make_everef_pipeline_config
+
+MARKET_HISTORY_SPEC = DatasetPublisherSpec(
+    dataset_name="market-history",
+    update_mode=UpdateMode.MUTABLE,
+    data_tables=(RawDuckLakeTable.MARKET_HISTORY,),
+    provenance_tables=(RawDuckLakeProvenanceTable.MARKET_HISTORY_OBJECTS,),
+    write_policy=ReplaceAuthoritativePartition(
+        partition_column="date",
+        key_columns=("date", "region_id", "type_id"),
+    ),
+    publication_scope=SourceDateScope("market_history"),
+)
 
 
 class _FakePubtrack:

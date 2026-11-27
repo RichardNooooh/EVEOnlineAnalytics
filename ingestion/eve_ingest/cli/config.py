@@ -33,6 +33,26 @@ class DuckLakeCliConfig:
 
 
 @dataclass(frozen=True)
+class StorageCliConfig:
+    local: bool
+    data_root: str | None = None
+    s3_bucket: str | None = None
+    s3_prefix: str = ""
+    s3_endpoint_url: str | None = None
+    s3_region: str | None = None
+
+
+@dataclass(frozen=True)
+class EverefMarketHistoryCliConfig:
+    start_date: date
+    end_date: date
+    storage: StorageCliConfig
+    everef_base_url: str
+    http_timeout_seconds: float = 30.0
+    http_max_retries: int = 3
+
+
+@dataclass(frozen=True)
 class EverefCliConfig:
     start_date: date
     end_date: date

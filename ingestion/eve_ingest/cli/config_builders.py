@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -7,13 +8,85 @@ from eve_ingest.cli.config import (
     DuckLakeBootstrapCliConfig,
     DuckLakeCliConfig,
     EverefCliConfig,
+    EverefMarketHistoryCliConfig,
     EverefReferencesCliConfig,
     RawFilesCliConfig,
+    StorageCliConfig,
 )
-from eve_ingest.util import parse_iso_date
+from eve_ingest.sources.everef.market_history_client import DEFAULT_EVEREF_BASE_URL
+from eve_ingest.util import DEFAULT_DATA_ROOT, parse_iso_date
 
 if TYPE_CHECKING:
     import argparse
+
+
+def build_storage_config(args: argparse.Namespace) -> StorageCliConfig:
+    local = bool(getattr(args, "local", False))
+    explicit_s3_bucket = getattr(args, "s3_bucket", None)
+
+    if local:
+        if explicit_s3_bucket is not None and str(explicit_s3_bucket).strip():
+            raise ValueError("--s3-bucket cannot be combined with --local")
+        data_root = str(
+            getattr(args, "data_root", None) or os.environ.get("EVE_MARKET_DATA_ROOT") or DEFAULT_DATA_ROOT
+        ).strip()
+        if not data_root:
+            raise ValueError("data_root must not be empty when --local is set")
+        return StorageCliConfig(local=True, data_root=data_root)
+
+    s3_bucket = str(explicit_s3_bucket or os.environ.get("EVE_MARKET_S3_BUCKET", "")).strip()
+    if not s3_bucket:
+        raise ValueError("S3 mode requires --s3-bucket or EVE_MARKET_S3_BUCKET (or pass --local for filesystem mode)")
+
+    raw_prefix = getattr(args, "s3_prefix", None)
+    s3_prefix = str(raw_prefix if raw_prefix is not None else os.environ.get("EVE_MARKET_S3_PREFIX", "")).strip()
+
+    raw_endpoint = getattr(args, "s3_endpoint_url", None)
+    endpoint_candidate = raw_endpoint if raw_endpoint is not None else os.environ.get("EVE_MARKET_S3_ENDPOINT_URL", "")
+    s3_endpoint_url = str(endpoint_candidate).strip() or None
+
+    raw_region = getattr(args, "s3_region", None)
+    region_candidate = raw_region if raw_region is not None else os.environ.get("EVE_MARKET_S3_REGION", "")
+    s3_region = str(region_candidate).strip() or None
+
+    return StorageCliConfig(
+        local=False,
+        s3_bucket=s3_bucket,
+        s3_prefix=s3_prefix,
+        s3_endpoint_url=s3_endpoint_url,
+        s3_region=s3_region,
+    )
+
+
+def build_everef_market_history_config(args: argparse.Namespace) -> EverefMarketHistoryCliConfig:
+    start_date = parse_iso_date(args.start_date, field_name="start_date")
+    end_date = parse_iso_date(args.end_date, field_name="end_date")
+    if start_date > end_date:
+        raise ValueError("start_date must be on or before end_date")
+
+    raw_base_url = getattr(args, "everef_base_url", None)
+    base_url = (
+        str(raw_base_url or os.environ.get("EVE_MARKET_EVEREF_BASE_URL") or DEFAULT_EVEREF_BASE_URL).strip().rstrip("/")
+    )
+    if not base_url.startswith(("http://", "https://")):
+        raise ValueError("everef_base_url must start with http:// or https://")
+
+    http_timeout_seconds = float(getattr(args, "http_timeout_seconds", 30.0))
+    if http_timeout_seconds <= 0:
+        raise ValueError("http_timeout_seconds must be greater than 0")
+
+    http_max_retries = int(getattr(args, "http_max_retries", 3))
+    if http_max_retries < 0:
+        raise ValueError("http_max_retries must be non-negative")
+
+    return EverefMarketHistoryCliConfig(
+        start_date=start_date,
+        end_date=end_date,
+        storage=build_storage_config(args),
+        everef_base_url=base_url,
+        http_timeout_seconds=http_timeout_seconds,
+        http_max_retries=http_max_retries,
+    )
 
 
 def build_everef_config(args: argparse.Namespace) -> EverefCliConfig:

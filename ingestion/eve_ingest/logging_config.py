@@ -80,7 +80,12 @@ def _iter_loggable_config_fields(config: object) -> list[tuple[str, object]]:
     allowed_fields = {
         "start_date",
         "end_date",
+        "local",
         "data_root",
+        "s3_bucket",
+        "s3_prefix",
+        "s3_endpoint_url",
+        "everef_base_url",
         "raw_root",
         "ducklake_metadata_schema",
     }

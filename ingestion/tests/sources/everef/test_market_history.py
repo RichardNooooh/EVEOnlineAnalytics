@@ -1,173 +1,375 @@
 from __future__ import annotations
 
 import bz2
-import logging
+import json
+import threading
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock
 
-import pyarrow as pa
+import duckdb
 import pytest
-from eve_ingest.ducklake.raw_tables import RawDuckLakeProvenanceTable, RawDuckLakeTable
-from eve_ingest.publication.results import PublishResult
-from eve_ingest.publication.specs import DatasetPublisherSpec, ReplaceAuthoritativePartition
-from eve_ingest.raw_objects import UpdateMode
-from eve_ingest.sources.everef.csv_io import parse_csv_to_arrow
-from eve_ingest.sources.everef.market_history import PUBLISHER_SPEC, discover_objects, publish_one
-from tests.sources.everef.conftest import make_cache_result
+from botocore.exceptions import EndpointConnectionError
+from eve_ingest.cli.config import EverefMarketHistoryCliConfig, StorageCliConfig
+from eve_ingest.sources.everef.market_history import (
+    backfill_market_history,
+    load_accepted_counts,
+    run_pipeline,
+)
+from eve_ingest.sources.everef.market_history_client import EverefMarketHistoryClient
+from eve_ingest.sources.everef.market_history_validation import (
+    MARKET_HISTORY_COLUMNS,
+    MarketHistoryValidationError,
+    parse_and_validate_market_history_archive,
+)
+from eve_ingest.storage import (
+    MARKET_HISTORY_ACCEPTED_COUNTS_KEY,
+    LocalFilesystemStorage,
+    market_history_original_key,
+    market_history_typed_key,
+)
 
 if TYPE_CHECKING:
-    import pathlib
-
-    from eve_ingest.publication.prepared_source import PreparedAuthoritativeArrowSource
-
-_ORIGINAL_COLS = [
-    "average",
-    "date",
-    "highest",
-    "lowest",
-    "order_count",
-    "volume",
-    "http_last_modified",
-    "region_id",
-    "type_id",
-]
+    from pathlib import Path
+    from types import TracebackType
 
 
-def test_publisher_spec_declares_market_history_mutations() -> None:
-    assert PUBLISHER_SPEC.dataset_name == "market-history"
-    assert PUBLISHER_SPEC.update_mode is UpdateMode.MUTABLE
-    assert PUBLISHER_SPEC.data_tables == (RawDuckLakeTable.MARKET_HISTORY,)
-    assert PUBLISHER_SPEC.provenance_tables == (RawDuckLakeProvenanceTable.MARKET_HISTORY_OBJECTS,)
-    assert isinstance(PUBLISHER_SPEC, DatasetPublisherSpec)
-    assert isinstance(PUBLISHER_SPEC.write_policy, ReplaceAuthoritativePartition)
-    assert PUBLISHER_SPEC.write_policy.partition_column == "date"
-    assert PUBLISHER_SPEC.write_policy.key_columns == ("date", "region_id", "type_id")
-    assert PUBLISHER_SPEC.scope_for({"source_date": "2026-01-01"}) == ("raw:market_history:source_date=2026-01-01")
+class _EverefFixtureServer:
+    """In-process HTTP server serving controlled Everef market-history fixtures."""
+
+    def __init__(self, *, totals: dict[str, int], archives: dict[str, bytes]) -> None:
+        self.totals = totals
+        self.archives = archives
+        self.requested_paths: list[str] = []
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> _EverefFixtureServer:
+        fixture = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                fixture.requested_paths.append(self.path)
+                if self.path == "/market-history/totals.json":
+                    body = json.dumps(fixture.totals).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path in fixture.archives:
+                    body = fixture.archives[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-bzip2")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 
 
-class TestBuildRawObjectRequests:
-    def test_dates_and_urls(self) -> None:
-        objects = discover_objects(MagicMock(start_date=date(2026, 1, 1), end_date=date(2026, 1, 3)))
+def _bz2_csv(rows: list[str], *, header: str | None = None) -> bytes:
+    header_line = header or "average,date,highest,lowest,order_count,volume,http_last_modified,region_id,type_id"
+    content = "\n".join([header_line, *rows]) + "\n"
+    return bz2.compress(content.encode("utf-8"))
 
-        assert len(objects) == 3
 
-        assert objects[0].source_url == (
-            "https://data.everef.net/market-history/2026/market-history-2026-01-01.csv.bz2"
+class TestValidation:
+    def test_valid_archive_drops_http_last_modified_and_enforces_schema(self, tmp_path: Path) -> None:
+        archive = tmp_path / "market-history-2026-01-01.csv.bz2"
+        archive.write_bytes(
+            _bz2_csv(
+                [
+                    "10.5,2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,34",
+                    "25.0,2026-01-01,26.0,24.0,5,200,2026-01-02T11:01:55Z,10000043,34",
+                ]
+            )
         )
-        assert objects[0].identity_key == {"source_date": "2026-01-01"}
 
-        assert objects[1].source_url == (
-            "https://data.everef.net/market-history/2026/market-history-2026-01-02.csv.bz2"
+        table = parse_and_validate_market_history_archive(archive, expected_date=date(2026, 1, 1))
+
+        assert tuple(table.column_names) == MARKET_HISTORY_COLUMNS
+        assert "http_last_modified" not in table.column_names
+        assert table.num_rows == 2
+
+    def test_rejects_mismatched_row_date(self, tmp_path: Path) -> None:
+        archive = tmp_path / "market-history-2026-01-01.csv.bz2"
+        archive.write_bytes(
+            _bz2_csv(
+                [
+                    "10.5,2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,34",
+                    "25.0,2026-01-02,26.0,24.0,5,200,2026-01-02T11:01:55Z,10000043,34",
+                ]
+            )
         )
-        assert objects[1].identity_key == {"source_date": "2026-01-02"}
 
-        assert objects[2].source_url == (
-            "https://data.everef.net/market-history/2026/market-history-2026-01-03.csv.bz2"
+        with pytest.raises(MarketHistoryValidationError, match="does not match filename date"):
+            parse_and_validate_market_history_archive(archive, expected_date=date(2026, 1, 1))
+
+    @pytest.mark.parametrize(
+        ("row", "expected_col"),
+        [
+            ("10.5,2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,,34", "region_id"),
+            ("10.5,2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,", "type_id"),
+            ("10.5,,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,34", "date"),
+            (",2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,34", "average"),
+        ],
+    )
+    def test_rejects_null_keys_and_required_fields(self, tmp_path: Path, row: str, expected_col: str) -> None:
+        archive = tmp_path / "market-history-2026-01-01.csv.bz2"
+        archive.write_bytes(_bz2_csv([row]))
+
+        with pytest.raises(MarketHistoryValidationError, match=expected_col):
+            parse_and_validate_market_history_archive(archive, expected_date=date(2026, 1, 1))
+
+    def test_rejects_duplicate_region_type_keys(self, tmp_path: Path) -> None:
+        archive = tmp_path / "market-history-2026-01-01.csv.bz2"
+        archive.write_bytes(
+            _bz2_csv(
+                [
+                    "10.5,2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,34",
+                    "11.0,2026-01-01,12.5,10.0,15,1100,2026-01-02T11:01:55Z,10000002,34",
+                ]
+            )
         )
-        assert objects[2].identity_key == {"source_date": "2026-01-03"}
 
-    def test_single_date(self) -> None:
-        objects = discover_objects(MagicMock(start_date=date(2026, 6, 15), end_date=date(2026, 6, 15)))
+        with pytest.raises(MarketHistoryValidationError, match=r"duplicate \(region_id, type_id\)"):
+            parse_and_validate_market_history_archive(archive, expected_date=date(2026, 1, 1))
 
-        assert len(objects) == 1
-        assert objects[0].source_url == (
-            "https://data.everef.net/market-history/2026/market-history-2026-06-15.csv.bz2"
+    @pytest.mark.parametrize("bad_price", ["inf", "-inf", "NaN"])
+    def test_rejects_non_finite_prices(self, tmp_path: Path, bad_price: str) -> None:
+        archive = tmp_path / "market-history-2026-01-01.csv.bz2"
+        archive.write_bytes(_bz2_csv([f"{bad_price},2026-01-01,12.0,9.5,14,1000,2026-01-02T11:01:55Z,10000002,34"]))
+
+        with pytest.raises(MarketHistoryValidationError):
+            parse_and_validate_market_history_archive(archive, expected_date=date(2026, 1, 1))
+
+    def test_rejects_missing_required_column(self, tmp_path: Path) -> None:
+        archive = tmp_path / "market-history-2026-01-01.csv.bz2"
+        archive.write_bytes(
+            _bz2_csv(
+                ["10.5,2026-01-01,12.0,9.5,14,10000002,34"],
+                header="average,date,highest,lowest,order_count,region_id,type_id",
+            )
         )
-        assert objects[0].identity_key == {"source_date": "2026-06-15"}
 
-    def test_logs_daily_archive_queue(self, caplog: pytest.LogCaptureFixture) -> None:
-        logger = logging.getLogger("eve_ingest.sources.everef")
-        logger.addHandler(caplog.handler)
+        with pytest.raises(MarketHistoryValidationError):
+            parse_and_validate_market_history_archive(archive, expected_date=date(2026, 1, 1))
+
+
+class TestBackfillMarketHistory:
+    def test_multi_date_backfill_skips_unlisted_and_readable_by_duckdb(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        for env_var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+            monkeypatch.delenv(env_var, raising=False)
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "no-creds"))
+
+        day1_bytes = _bz2_csv(
+            [
+                "4.25,2026-01-01,4.50,4.00,12,5000,2026-01-02T01:00:00Z,10000002,34",
+                "4.30,2026-01-01,4.60,4.10,8,2000,2026-01-02T01:00:00Z,10000043,34",
+                "120.5,2026-01-01,125.0,118.0,3,50,2026-01-02T01:00:00Z,10000032,35",
+            ]
+        )
+        day3_bytes = _bz2_csv(
+            [
+                "4.40,2026-01-03,4.70,4.20,15,6100,2026-01-04T01:00:00Z,10000002,34",
+                "9.99,2026-01-03,10.50,9.50,4,400,2026-01-04T01:00:00Z,10000043,36",
+            ]
+        )
+
+        # Intentionally advertise a different total for 2026-01-01 (999) to verify
+        # accepted counts come from validated data, not totals.json.
+        totals = {"2026-01-01": 999, "2026-01-03": 2}
+        archives = {
+            "/market-history/2026/market-history-2026-01-01.csv.bz2": day1_bytes,
+            "/market-history/2026/market-history-2026-01-03.csv.bz2": day3_bytes,
+        }
+
+        data_root = tmp_path / "empty-data-root"
+        with _EverefFixtureServer(totals=totals, archives=archives) as server:
+            config = EverefMarketHistoryCliConfig(
+                start_date=date(2026, 1, 1),
+                end_date=date(2026, 1, 3),
+                storage=StorageCliConfig(local=True, data_root=str(data_root)),
+                everef_base_url=server.base_url,
+            )
+            exit_code = run_pipeline(config)
+            assert exit_code == 0
+            assert "/market-history/2026/market-history-2026-01-02.csv.bz2" not in server.requested_paths
+
+            # Re-running the same range skips already-accepted dates without downloading again.
+            server.requested_paths.clear()
+            assert run_pipeline(config) == 0
+            assert server.requested_paths == ["/market-history/totals.json"]
+
+        storage = LocalFilesystemStorage(data_root)
+        assert storage.read_bytes(market_history_original_key(date(2026, 1, 1))) == day1_bytes
+        assert storage.read_bytes(market_history_original_key(date(2026, 1, 3))) == day3_bytes
+        assert not storage.exists(market_history_original_key(date(2026, 1, 2)))
+        assert storage.exists(market_history_typed_key(date(2026, 1, 1)))
+        assert storage.exists(market_history_typed_key(date(2026, 1, 3)))
+        assert not storage.exists(market_history_typed_key(date(2026, 1, 2)))
+        assert load_accepted_counts(storage) == {"2026-01-01": 3, "2026-01-03": 2}
+
+        # Verify standalone DuckDB reads exact dates, keys, types, and market values.
+        con = duckdb.connect(":memory:")
         try:
-            with caplog.at_level(logging.INFO, logger=logger.name):
-                discover_objects(MagicMock(start_date=date(2026, 1, 1), end_date=date(2026, 1, 2)))
+            glob_path = str(data_root / "typed/everef/market-history/*.parquet")
+            schema_rows = con.execute(f"DESCRIBE SELECT * FROM read_parquet('{glob_path}')").fetchall()
+            assert [(r[0], r[1]) for r in schema_rows] == [
+                ("date", "DATE"),
+                ("region_id", "BIGINT"),
+                ("type_id", "BIGINT"),
+                ("average", "DOUBLE"),
+                ("highest", "DOUBLE"),
+                ("lowest", "DOUBLE"),
+                ("order_count", "BIGINT"),
+                ("volume", "BIGINT"),
+            ]
+            rows = con.execute(
+                f"""
+                SELECT date, region_id, type_id, average, highest, lowest, order_count, volume
+                FROM read_parquet('{glob_path}')
+                ORDER BY date, region_id, type_id
+                """
+            ).fetchall()
         finally:
-            logger.removeHandler(caplog.handler)
+            con.close()
 
-        assert "Queued daily archive source_date=2026-01-01" in caplog.text
-        assert "Queued daily archive source_date=2026-01-02" in caplog.text
+        assert rows == [
+            (date(2026, 1, 1), 10000002, 34, 4.25, 4.5, 4.0, 12, 5000),
+            (date(2026, 1, 1), 10000032, 35, 120.5, 125.0, 118.0, 3, 50),
+            (date(2026, 1, 1), 10000043, 34, 4.3, 4.6, 4.1, 8, 2000),
+            (date(2026, 1, 3), 10000002, 34, 4.4, 4.7, 4.2, 15, 6100),
+            (date(2026, 1, 3), 10000043, 36, 9.99, 10.5, 9.5, 4, 400),
+        ]
 
-
-class TestParseCsvToArrow:
-    CSV_CONTENT = (
-        "average,date,highest,lowest,order_count,volume,"
-        "http_last_modified,region_id,type_id\n"
-        "9.99,2026-01-01,9.99,9.99,1,24,"
-        "2026-01-02T11:01:55Z,10000001,19\n"
-    )
-
-    @pytest.fixture
-    def csv_path(self, tmp_path: pathlib.Path) -> pathlib.Path:
-        path = tmp_path / "market-history-2026-01-01.csv.bz2"
-        with bz2.open(path, "wt") as f:
-            f.write(self.CSV_CONTENT)
-        return path
-
-    def test_parses_without_provenance(self, csv_path: pathlib.Path) -> None:
-        result = make_cache_result(
-            str(csv_path),
-            content_length=csv_path.stat().st_size,
-            last_modified="2026-01-02T11:01:55Z",
-            source_url="https://data.everef.net/market-history/2026/market-history-2026-01-01.csv.bz2",
+    def test_invalid_archive_leaves_storage_and_counts_unchanged(self, tmp_path: Path) -> None:
+        bad_day_bytes = _bz2_csv(
+            [
+                "4.25,2026-01-99,4.50,4.00,12,5000,2026-01-02T01:00:00Z,10000002,34",
+            ]
         )
-        table = parse_csv_to_arrow(result)
-
-        for col in _ORIGINAL_COLS:
-            assert col in table.column_names, f"missing column: {col}"
-
-        assert len(table) == 1
-        assert table.column("average")[0].as_py() == 9.99
-        assert table.column("region_id")[0].as_py() == 10000001
-        assert table.column("type_id")[0].as_py() == 19
-
-        # Verify no provenance columns were added
-        for col in table.column_names:
-            assert not col.startswith("_source"), f"Unexpected provenance column: {col}"
-        assert "_ingested_at" not in table.column_names
-
-    def test_handles_missing_last_modified(self, csv_path: pathlib.Path) -> None:
-        result = make_cache_result(
-            str(csv_path),
-            last_modified=None,
-            source_url="https://data.everef.net/market-history/2026/market-history-2026-01-01.csv.bz2",
+        good_day_bytes = _bz2_csv(
+            [
+                "4.40,2026-01-02,4.70,4.20,15,6100,2026-01-03T01:00:00Z,10000002,34",
+            ]
         )
-        table = parse_csv_to_arrow(result)
+        totals = {"2026-01-01": 1, "2026-01-02": 1}
+        archives = {
+            "/market-history/2026/market-history-2026-01-01.csv.bz2": bad_day_bytes,
+            "/market-history/2026/market-history-2026-01-02.csv.bz2": good_day_bytes,
+        }
 
-        # parse_csv_to_arrow does not add provenance columns
-        assert "_source_last_modified" not in table.column_names
-        assert "_source_content_length" not in table.column_names
-        # Original columns are still present
-        assert "average" in table.column_names
+        storage = LocalFilesystemStorage(tmp_path / "data")
+        with (
+            _EverefFixtureServer(totals=totals, archives=archives) as server,
+            EverefMarketHistoryClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            summary = backfill_market_history(
+                start_date=date(2026, 1, 1),
+                end_date=date(2026, 1, 2),
+                storage=storage,
+                client=client,
+            )
 
+        assert "2026-01-01" in summary.failed_dates
+        assert summary.published_dates == {"2026-01-02": 1}
+        assert not storage.exists(market_history_original_key(date(2026, 1, 1)))
+        assert not storage.exists(market_history_typed_key(date(2026, 1, 1)))
+        assert storage.exists(market_history_original_key(date(2026, 1, 2)))
+        assert storage.exists(market_history_typed_key(date(2026, 1, 2)))
+        assert load_accepted_counts(storage) == {"2026-01-02": 1}
 
-def test_publish_one_calls_replace_partition_arrow(monkeypatch: pytest.MonkeyPatch) -> None:
-    result = make_cache_result(
-        "/tmp/market-history-2026-01-01.csv.bz2",
-        dataset_name="market-history",
-        identity_key={"source_date": "2026-01-01"},
-        source_url="https://data.everef.net/market-history/2026/market-history-2026-01-01.csv.bz2",
-    )
-    ctx = MagicMock()
-    ctx.source_ref_id.return_value = "fake_soid"
-    ctx.replace_partition_arrow.return_value = PublishResult(
-        success=True,
-        source_date="2026-01-01",
-        write_metrics=(MagicMock(attempted_rows=1, inserted_rows=1, matched_rows=0),),
-    )
-    monkeypatch.setattr(
-        "eve_ingest.sources.everef.market_history.parse_csv_to_arrow",
-        lambda result: pa.table({"date": [date(2026, 1, 1)], "region_id": [10000001], "type_id": [34]}),
-    )
+    def test_accepted_counts_do_not_advance_when_parquet_publish_fails(self, tmp_path: Path) -> None:
+        day1_bytes = _bz2_csv(["4.25,2026-01-01,4.50,4.00,12,5000,2026-01-02T01:00:00Z,10000002,34"])
 
-    outcome = publish_one(result, ctx)
-    assert outcome.success is True
-    assert outcome.source_date == "2026-01-01"
-    assert len(outcome.write_metrics) == 1
-    ctx.replace_partition_arrow.assert_called_once()
-    call_args = ctx.replace_partition_arrow.call_args
-    prepared: PreparedAuthoritativeArrowSource = call_args[0][0]
-    assert prepared.table is RawDuckLakeTable.MARKET_HISTORY
-    assert "source_ref_id" in prepared.arrow_table.column_names
-    assert "source_market_date" in prepared.arrow_table.column_names
-    assert call_args.kwargs["source_ref_id"] == "fake_soid"
+        class _FailingParquetStorage(LocalFilesystemStorage):
+            def write_file(self, key: str, src_path: Path) -> None:
+                if key.endswith(".parquet"):
+                    raise OSError("simulated parquet upload failure")
+                super().write_file(key, src_path)
+
+        storage = _FailingParquetStorage(tmp_path / "data")
+        with (
+            _EverefFixtureServer(
+                totals={"2026-01-01": 1},
+                archives={"/market-history/2026/market-history-2026-01-01.csv.bz2": day1_bytes},
+            ) as server,
+            EverefMarketHistoryClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            summary = backfill_market_history(
+                start_date=date(2026, 1, 1),
+                end_date=date(2026, 1, 1),
+                storage=storage,
+                client=client,
+            )
+
+        assert "2026-01-01" in summary.failed_dates
+        assert summary.published_dates == {}
+        assert not storage.exists(MARKET_HISTORY_ACCEPTED_COUNTS_KEY)
+        assert load_accepted_counts(storage) == {}
+
+    def test_s3_failure_never_falls_back_to_local_disk(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        local_root = tmp_path / "must-stay-empty"
+        monkeypatch.setenv("EVE_MARKET_DATA_ROOT", str(local_root))
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+        config = EverefMarketHistoryCliConfig(
+            start_date=date(2026, 1, 1),
+            end_date=date(2026, 1, 1),
+            storage=StorageCliConfig(
+                local=False,
+                s3_bucket="eve-market-test",
+                s3_endpoint_url="http://127.0.0.1:1",
+                s3_region="us-east-1",
+            ),
+            everef_base_url="http://127.0.0.1:1",
+            http_timeout_seconds=1.0,
+            http_max_retries=0,
+        )
+
+        with pytest.raises(EndpointConnectionError):
+            run_pipeline(config)
+
+        assert not local_root.exists()
