@@ -108,6 +108,23 @@ def test_market_history_blank_date_bounds_treated_as_full_refresh(monkeypatch: p
     assert config.end_date is None
 
 
+def test_market_history_allows_open_ended_start_date_with_blank_or_omitted_end_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    for argv in (
+        ["everef", "market-history", "--start-date", "2025-01-01", "--local"],
+        ["everef", "market-history", "--start-date", "2025-01-01", "--end-date", "", "--local"],
+    ):
+        config = build_everef_market_history_config(parser.parse_args(argv))
+        assert config.start_date == date(2025, 1, 1)
+        assert config.end_date is None
+
+
 @pytest.mark.parametrize(
     ("argv", "error_message"),
     [
@@ -126,33 +143,11 @@ def test_market_history_blank_date_bounds_treated_as_full_refresh(monkeypatch: p
             [
                 "everef",
                 "market-history",
-                "--start-date",
-                "2025-01-01",
-                "--local",
-            ],
-            "Provide both --start-date and --end-date",
-        ),
-        (
-            [
-                "everef",
-                "market-history",
                 "--end-date",
                 "2025-01-31",
                 "--local",
             ],
-            "Provide both --start-date and --end-date",
-        ),
-        (
-            [
-                "everef",
-                "market-history",
-                "--start-date",
-                "2025-01-01",
-                "--end-date",
-                "",
-                "--local",
-            ],
-            "Provide both --start-date and --end-date",
+            "--end-date requires --start-date",
         ),
         (
             [
@@ -407,11 +402,11 @@ def test_legacy_everef_orders_validation_errors(argv: list[str], error_message: 
             [
                 "everef",
                 "market-history",
-                "--start-date",
-                "2025-01-01",
+                "--end-date",
+                "2025-01-31",
                 "--local",
             ],
-            "Provide both --start-date and --end-date",
+            "--end-date requires --start-date",
         ),
         (
             [

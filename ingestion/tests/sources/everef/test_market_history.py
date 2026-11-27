@@ -443,10 +443,16 @@ class TestBackfillMarketHistory:
                 "/market-history/2026/market-history-2026-01-04.csv.bz2",
             ]
 
-            with pytest.raises(ValueError, match="Provide both start_date and end_date"):
-                backfill_market_history(start_date=date(2026, 1, 2), end_date=None, storage=storage, client=client)
+            open_ended = backfill_market_history(
+                start_date=date(2026, 1, 2),
+                end_date=None,
+                storage=storage,
+                client=client,
+            )
+            assert open_ended.listed_dates == ["2026-01-02", "2026-01-04", "2026-01-05"]
+            assert open_ended.published_dates == {"2026-01-05": 2}
 
-            with pytest.raises(ValueError, match="Provide both start_date and end_date"):
+            with pytest.raises(ValueError, match="end_date requires start_date"):
                 backfill_market_history(start_date=None, end_date=date(2026, 1, 4), storage=storage, client=client)
 
             with pytest.raises(ValueError, match="start_date must be on or before end_date"):

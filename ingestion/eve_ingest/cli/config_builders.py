@@ -65,11 +65,8 @@ def build_everef_market_history_config(args: argparse.Namespace) -> EverefMarket
     start_str = str(raw_start).strip() if raw_start is not None else ""
     end_str = str(raw_end).strip() if raw_end is not None else ""
 
-    if bool(start_str) != bool(end_str):
-        raise ValueError(
-            "Provide both --start-date and --end-date for a bounded backfill, "
-            "or omit both for a full refresh from 2022-06-01"
-        )
+    if end_str and not start_str:
+        raise ValueError("--end-date requires --start-date")
 
     start_date = parse_iso_date(start_str, field_name="start_date") if start_str else None
     end_date = parse_iso_date(end_str, field_name="end_date") if end_str else None
@@ -135,19 +132,20 @@ def build_everef_references_config(args: argparse.Namespace) -> EverefReferences
     history = bool(getattr(args, "history", False))
     raw_start_date = getattr(args, "start_date", None)
     raw_end_date = getattr(args, "end_date", None)
+    start_date_text = raw_start_date.strip() or None if isinstance(raw_start_date, str) else raw_start_date
     end_date_text = raw_end_date.strip() or None if isinstance(raw_end_date, str) else raw_end_date
 
     if history:
         start_date = (
-            parse_iso_date(raw_start_date, field_name="start_date")
-            if raw_start_date is not None
+            parse_iso_date(start_date_text, field_name="start_date")
+            if start_date_text is not None
             else DEFAULT_REFERENCE_HISTORY_START_DATE
         )
         end_date = parse_iso_date(end_date_text, field_name="end_date") if end_date_text is not None else None
         if end_date is not None and start_date > end_date:
             raise ValueError("start_date must be on or before end_date")
     else:
-        if raw_start_date is not None:
+        if start_date_text is not None:
             raise ValueError("--start-date requires --history")
         if end_date_text is not None:
             raise ValueError("--end-date requires --history")

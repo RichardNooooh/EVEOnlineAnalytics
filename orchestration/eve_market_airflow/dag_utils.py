@@ -209,9 +209,9 @@ def build_parquet_backfill_dag(
         command.extend(
             [
                 "--start-date",
-                "{{ params.start_date }}",
+                "{{ params.start_date or '' }}",
                 "--end-date",
-                "{{ params.end_date }}",
+                "{{ params.end_date or '' }}",
             ]
         )
     command.extend(parquet_ingestion_command_args())
@@ -220,8 +220,8 @@ def build_parquet_backfill_dag(
 
     params = (
         {
-            "start_date": Param("2026-01-01", type="string"),
-            "end_date": Param("2026-01-01", type="string"),
+            "start_date": Param("2022-06-01", type=["null", "string"]),
+            "end_date": Param(None, type=["null", "string"]),
         }
         if has_date_range
         else None
@@ -252,8 +252,8 @@ def build_parquet_reference_backfill_dag(
     *,
     dag_id: str,
     tags: list[str],
-    default_start_date: str = "2023-04-29",
-    default_end_date: str = "",
+    default_start_date: str | None = "2023-04-29",
+    default_end_date: str | None = None,
     use_writer_pool: bool = True,
 ):
     command = [
@@ -261,14 +261,14 @@ def build_parquet_reference_backfill_dag(
         "references",
         "--history",
         "--start-date",
-        "{{ params.start_date }}",
+        "{{ params.start_date or '' }}",
         "--end-date",
-        "{{ params.end_date }}",
+        "{{ params.end_date or '' }}",
         *parquet_ingestion_command_args(),
     ]
     params = {
-        "start_date": Param(default_start_date, type="string"),
-        "end_date": Param(default_end_date, type="string"),
+        "start_date": Param(default_start_date, type=["null", "string"]),
+        "end_date": Param(default_end_date, type=["null", "string"]),
     }
     pool = canonical_writer_pool() if use_writer_pool else None
 

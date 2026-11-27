@@ -128,11 +128,8 @@ def backfill_market_history(
     scratch_root: Path | None = None,
 ) -> MarketHistoryBackfillSummary:
     """Refresh or backfill missing and growing Everef market-history dates without shrinking history."""
-    if (start_date is None) != (end_date is None):
-        raise ValueError(
-            "Provide both start_date and end_date for a bounded backfill, "
-            "or omit both for a full refresh from 2022-06-01"
-        )
+    if start_date is None and end_date is not None:
+        raise ValueError("end_date requires start_date")
     if start_date is not None and end_date is not None and start_date > end_date:
         raise ValueError("start_date must be on or before end_date")
 
@@ -140,12 +137,13 @@ def backfill_market_history(
     totals = client.fetch_totals()
     summary = MarketHistoryBackfillSummary()
 
-    if start_date is None and end_date is None:
+    if end_date is None:
+        floor_date = start_date if start_date is not None else MARKET_HISTORY_MIN_DATE
         candidate_dates = sorted(
-            parsed for raw_date in totals if (parsed := date.fromisoformat(raw_date)) >= MARKET_HISTORY_MIN_DATE
+            parsed for raw_date in totals if (parsed := date.fromisoformat(raw_date)) >= floor_date
         )
     else:
-        assert start_date is not None and end_date is not None
+        assert start_date is not None
         candidate_dates = list(iter_dates(start_date, end_date))
 
     for market_date in candidate_dates:

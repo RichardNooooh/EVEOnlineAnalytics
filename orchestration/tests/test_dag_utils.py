@@ -209,8 +209,10 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
 
     market_history = module.backfill_market_history
     assert market_history["dag_kwargs"]["dag_id"] == "backfill_market_history"
-    assert market_history["dag_kwargs"]["params"]["start_date"].default == "2026-01-01"
-    assert market_history["dag_kwargs"]["params"]["end_date"].default == "2026-01-01"
+    assert market_history["dag_kwargs"]["params"]["start_date"].default == "2022-06-01"
+    assert market_history["dag_kwargs"]["params"]["start_date"].kwargs["type"] == ["null", "string"]
+    assert market_history["dag_kwargs"]["params"]["end_date"].default is None
+    assert market_history["dag_kwargs"]["params"]["end_date"].kwargs["type"] == ["null", "string"]
     mh_task = market_history["task"]
     assert mh_task.pool == "canonical_market_writer"
     assert mh_task.pool_slots == 1
@@ -218,9 +220,9 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
         "everef",
         "market-history",
         "--start-date",
-        "{{ params.start_date }}",
+        "{{ params.start_date or '' }}",
         "--end-date",
-        "{{ params.end_date }}",
+        "{{ params.end_date or '' }}",
         "--local",
         "--data-root",
         "/opt/eve-market/data",
@@ -247,7 +249,9 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
     backfill_references = module.backfill_references
     assert backfill_references["dag_kwargs"]["dag_id"] == "backfill_references"
     assert backfill_references["dag_kwargs"]["params"]["start_date"].default == "2023-04-29"
-    assert backfill_references["dag_kwargs"]["params"]["end_date"].default == ""
+    assert backfill_references["dag_kwargs"]["params"]["start_date"].kwargs["type"] == ["null", "string"]
+    assert backfill_references["dag_kwargs"]["params"]["end_date"].default is None
+    assert backfill_references["dag_kwargs"]["params"]["end_date"].kwargs["type"] == ["null", "string"]
     bf_ref_task = backfill_references["task"]
     assert bf_ref_task.pool == "canonical_market_writer"
     assert bf_ref_task.pool_slots == 1
@@ -256,9 +260,9 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
         "references",
         "--history",
         "--start-date",
-        "{{ params.start_date }}",
+        "{{ params.start_date or '' }}",
         "--end-date",
-        "{{ params.end_date }}",
+        "{{ params.end_date or '' }}",
         "--local",
         "--data-root",
         "/opt/eve-market/data",
