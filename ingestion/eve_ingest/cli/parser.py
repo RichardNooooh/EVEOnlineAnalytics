@@ -150,11 +150,40 @@ def build_parser() -> argparse.ArgumentParser:
 
     everef_references_parser = everef_subparsers.add_parser(
         "references",
-        help="Ingest latest EVE reference data tarball.",
+        help="Acquire dated Everef reference-data archives.",
+        conflict_handler="resolve",
         parents=[
-            shared_parents["runtime"],
-            shared_parents["ducklake"],
+            shared_parents["parquet_storage"],
+            shared_parents["everef_http"],
         ],
+    )
+    everef_references_parser.add_argument(
+        "--http-timeout-seconds",
+        default=60.0,
+        type=float,
+        help="Per-request HTTP timeout in seconds.",
+    )
+    everef_references_parser.add_argument(
+        "--history",
+        action="store_true",
+        default=False,
+        help="Backfill all available dated reference archives in the selected range.",
+    )
+    everef_references_parser.add_argument(
+        "--start-date",
+        default=None,
+        help="Inclusive YYYY-MM-DD start date for --history (defaults to 2023-04-29).",
+    )
+    everef_references_parser.add_argument(
+        "--end-date",
+        default=None,
+        help="Optional inclusive YYYY-MM-DD end date for --history (blank means unbounded).",
+    )
+    everef_references_parser.add_argument(
+        "--download-workers",
+        default=1,
+        type=int,
+        help="Maximum concurrent reference archive downloads.",
     )
     everef_references_parser.set_defaults(
         handler=_run_pipeline,

@@ -5,12 +5,13 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from threading import Barrier, Lock, Thread
 from types import SimpleNamespace
 
 import pytest
-from eve_ingest.cli.config import EverefReferencesCliConfig
+from eve_ingest.cli.config import EverefCliConfig
 from eve_ingest.ducklake.locks import DuckLakeLockTimeoutError, DuckLakeLockToken
 from eve_ingest.ducklake.raw_tables import (
     DuckLakeWriteMetrics,
@@ -27,14 +28,40 @@ from eve_ingest.publication.source_prep import SourcePreparationContext
 from eve_ingest.publication.specs import (
     DatasetPublisherSpec,
     ReplaceAuthoritativePartition,
+    ReplaceReferenceTables,
     SourceDateScope,
+    StaticScope,
 )
 from eve_ingest.raw_objects import AcquiredRawObject, RawObjectRequest, UpdateMode
 from eve_ingest.raw_objects.ledger.models import CurrentRawObjectState, PublicationContext
 from eve_ingest.sources.everef.fuzzwork_orders import PUBLISHER_SPEC as FUZZWORK_ORDERS_SPEC
 from eve_ingest.sources.everef.market_orders import PUBLISHER_SPEC as MARKET_ORDERS_SPEC
-from eve_ingest.sources.everef.reference_data import PUBLISHER_SPEC as REFERENCES_SPEC
 from tests.sources.everef.conftest import make_cache_result, make_everef_pipeline_config
+
+REFERENCES_SPEC = DatasetPublisherSpec(
+    dataset_name="reference-data",
+    update_mode=UpdateMode.MUTABLE,
+    data_tables=(
+        RawDuckLakeTable.REFERENCE_TYPES,
+        RawDuckLakeTable.REFERENCE_REGIONS,
+        RawDuckLakeTable.REFERENCE_GROUPS,
+        RawDuckLakeTable.REFERENCE_CATEGORIES,
+        RawDuckLakeTable.REFERENCE_MARKET_GROUPS,
+    ),
+    provenance_tables=(RawDuckLakeProvenanceTable.REFERENCE_OBJECTS,),
+    write_policy=ReplaceReferenceTables(),
+    publication_scope=StaticScope("raw:references:full_extract"),
+)
+
+
+def _make_runner_config(tmp_path: Path) -> EverefCliConfig:
+    return make_everef_pipeline_config(
+        EverefCliConfig,
+        tmp_path,
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 1),
+    )
+
 
 MARKET_HISTORY_SPEC = DatasetPublisherSpec(
     dataset_name="market-history",
@@ -286,7 +313,7 @@ def test_run_pipeline_does_not_mark_partial_snapshot_scope_published(
             raise outcome
         return outcome
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [
         RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"}),
         RawObjectRequest(source_url="https://example.com/b.csv.bz2", identity_key={"source_date": "2026-01-01"}),
@@ -328,10 +355,7 @@ def test_run_pipeline_logs_summary_and_day_summary(
 
     pipeline_logger = logging.getLogger("eve_ingest.publication.runner")
 
-    config = make_everef_pipeline_config(
-        EverefReferencesCliConfig,
-        tmp_path,
-    )
+    config = _make_runner_config(tmp_path)
     objects = [
         RawObjectRequest(
             source_url="https://data.everef.net/market-history/2026/market-history-2026-01-01.csv.bz2",
@@ -390,7 +414,7 @@ def test_run_pipeline_rejects_writer_mode_mismatch_before_marking_published(monk
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"})]
 
     def publish_one(result, ctx) -> PublishResult:
@@ -476,7 +500,7 @@ def test_run_pipeline_locks_per_scope_and_threads_publication_context(monkeypatc
     )
     monkeypatch.setenv("AIRFLOW_CTX_RUN_ID", "airflow-run-123")
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [
         RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"}),
         RawObjectRequest(source_url="https://example.com/b.csv.bz2", identity_key={"source_date": "2026-01-02"}),
@@ -534,7 +558,7 @@ def test_run_pipeline_fails_whole_run_on_publication_lock_contention(monkeypatch
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"})]
 
     def publish_one(result, ctx) -> PublishResult:
@@ -596,7 +620,7 @@ def test_run_pipeline_rechecks_publication_after_lock_and_skips(monkeypatch, tmp
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"})]
 
     def publish_one(result, ctx) -> PublishResult:
@@ -667,7 +691,7 @@ def test_run_pipeline_skips_stale_mutable_result_after_lock(monkeypatch, tmp_pat
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"})]
 
     def publish_one(result, ctx) -> PublishResult:
@@ -736,7 +760,7 @@ def test_run_pipeline_skips_stale_mutable_result_with_missing_file_after_lock(mo
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"})]
 
     def publish_one(result, ctx) -> PublishResult:
@@ -808,7 +832,7 @@ def test_run_pipeline_skips_stale_reference_latest_result_after_lock(monkeypatch
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [
         RawObjectRequest(
             source_url="https://data.everef.net/reference-data/reference-data-latest.tar.xz",
@@ -945,7 +969,7 @@ def _run_parallel_pipelines(
     monkeypatch.setattr("eve_ingest.publication.runner.RawTablePublisher", _FakeRawTablePublisher)
     monkeypatch.setattr("eve_ingest.publication.runner.SourceObjectProvenanceRepository", _FakeProvenanceRepository)
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    config = _make_runner_config(tmp_path)
     objects = [RawObjectRequest(source_url="https://example.com/a.csv.bz2", identity_key={"source_date": "2026-01-01"})]
     exit_codes: list[int] = []
     errors: list[BaseException] = []

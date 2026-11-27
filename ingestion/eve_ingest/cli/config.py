@@ -63,9 +63,14 @@ class EverefCliConfig:
 
 @dataclass(frozen=True)
 class EverefReferencesCliConfig:
-    data_root: str
-    raw_files: RawFilesCliConfig
-    ducklake: DuckLakeCliConfig
+    storage: StorageCliConfig
+    everef_base_url: str
+    history: bool = False
+    start_date: date | None = None
+    end_date: date | None = None
+    download_workers: int = 1
+    http_timeout_seconds: float = 60.0
+    http_max_retries: int = 3
 
 
 @dataclass(frozen=True)

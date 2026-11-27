@@ -3,18 +3,22 @@ from __future__ import annotations
 from eve_ingest.storage.backend import StorageBackend, normalize_storage_key
 from eve_ingest.storage.layout import (
     MARKET_HISTORY_ACCEPTED_COUNTS_KEY,
+    REFERENCE_ARCHIVES_INDEX_KEY,
     market_history_original_key,
     market_history_typed_key,
+    reference_original_key,
 )
 from eve_ingest.storage.local import LocalFilesystemStorage
 from eve_ingest.storage.s3 import S3Storage
 
 __all__ = [
     "MARKET_HISTORY_ACCEPTED_COUNTS_KEY",
+    "REFERENCE_ARCHIVES_INDEX_KEY",
     "LocalFilesystemStorage",
     "S3Storage",
     "StorageBackend",
     "market_history_original_key",
     "market_history_typed_key",
     "normalize_storage_key",
+    "reference_original_key",
 ]

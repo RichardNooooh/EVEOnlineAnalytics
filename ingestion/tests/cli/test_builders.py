@@ -543,3 +543,174 @@ def test_configure_logging_warns_on_invalid_env_level(
     captured = capsys.readouterr()
     assert "Invalid INGEST_LOG_LEVEL='BANANA'; falling back to INFO" in captured.err
     assert captured.err.count("info still logs") == 1
+
+
+def test_references_defaults_to_s3_latest_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from eve_ingest.cli.config_builders import build_everef_references_config
+
+    monkeypatch.setenv("EVE_MARKET_S3_BUCKET", "eve-market-prod")
+    monkeypatch.setenv("EVE_MARKET_S3_PREFIX", "analytics")
+    monkeypatch.delenv("EVE_MARKET_S3_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_EVEREF_BASE_URL", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(["everef", "references"])
+    config = build_everef_references_config(args)
+
+    assert config.storage.local is False
+    assert config.storage.s3_bucket == "eve-market-prod"
+    assert config.storage.s3_prefix == "analytics"
+    assert config.storage.data_root is None
+    assert config.everef_base_url == DEFAULT_EVEREF_BASE_URL
+    assert config.history is False
+    assert config.start_date is None
+    assert config.end_date is None
+    assert config.download_workers == 1
+    assert config.http_timeout_seconds == 60.0
+    assert config.http_max_retries == 3
+
+
+def test_references_history_defaults_and_blank_end_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import date
+
+    from eve_ingest.cli.config_builders import build_everef_references_config
+
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "everef",
+            "references",
+            "--history",
+            "--end-date",
+            "",
+            "--download-workers",
+            "4",
+            "--http-timeout-seconds",
+            "45",
+            "--local",
+        ]
+    )
+    config = build_everef_references_config(args)
+
+    assert config.storage.local is True
+    assert config.storage.data_root == DEFAULT_DATA_ROOT
+    assert config.history is True
+    assert config.start_date == date(2023, 4, 29)
+    assert config.end_date is None
+    assert config.download_workers == 4
+    assert config.http_timeout_seconds == 45.0
+
+
+def test_references_history_explicit_date_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import date
+
+    from eve_ingest.cli.config_builders import build_everef_references_config
+
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "everef",
+            "references",
+            "--history",
+            "--start-date",
+            "2024-01-01",
+            "--end-date",
+            "2024-06-30",
+            "--local",
+            "--data-root",
+            "/tmp/eve-data",
+        ]
+    )
+    config = build_everef_references_config(args)
+
+    assert config.history is True
+    assert config.start_date == date(2024, 1, 1)
+    assert config.end_date == date(2024, 6, 30)
+    assert config.storage.data_root == "/tmp/eve-data"
+
+
+def test_references_blank_end_date_allowed_without_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    from eve_ingest.cli.config_builders import build_everef_references_config
+
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(["everef", "references", "--end-date", "", "--local"])
+    config = build_everef_references_config(args)
+
+    assert config.history is False
+    assert config.start_date is None
+    assert config.end_date is None
+
+
+@pytest.mark.parametrize(
+    ("argv", "error_message"),
+    [
+        (
+            ["everef", "references"],
+            "S3 mode requires --s3-bucket or EVE_MARKET_S3_BUCKET",
+        ),
+        (
+            ["everef", "references", "--local", "--s3-bucket", "conflicting"],
+            "--s3-bucket cannot be combined with --local",
+        ),
+        (
+            ["everef", "references", "--start-date", "2023-04-29", "--local"],
+            "--start-date requires --history",
+        ),
+        (
+            ["everef", "references", "--end-date", "2026-01-01", "--local"],
+            "--end-date requires --history",
+        ),
+        (
+            ["everef", "references", "--history", "--start-date", "2025-13-01", "--local"],
+            "start_date must be a valid YYYY-MM-DD date",
+        ),
+        (
+            [
+                "everef",
+                "references",
+                "--history",
+                "--start-date",
+                "2025-02-01",
+                "--end-date",
+                "2025-01-31",
+                "--local",
+            ],
+            "start_date must be on or before end_date",
+        ),
+        (
+            ["everef", "references", "--download-workers", "0", "--local"],
+            "download_workers must be at least 1",
+        ),
+        (
+            ["everef", "references", "--everef-base-url", "ftp://invalid.example", "--local"],
+            "everef_base_url must start with http:// or https://",
+        ),
+        (
+            ["everef", "references", "--http-timeout-seconds", "0", "--local"],
+            "http_timeout_seconds must be greater than 0",
+        ),
+        (
+            ["everef", "references", "--http-max-retries", "-1", "--local"],
+            "http_max_retries must be non-negative",
+        ),
+    ],
+)
+def test_references_validation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    error_message: str,
+) -> None:
+    from eve_ingest.cli.config_builders import build_everef_references_config
+
+    monkeypatch.delenv("EVE_MARKET_S3_BUCKET", raising=False)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    with pytest.raises(ValueError, match=error_message):
+        build_everef_references_config(args)

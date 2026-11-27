@@ -2,304 +2,484 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, cast
+import lzma
+import tarfile
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal
 
-import pyarrow as pa
-
-from eve_ingest.archives.tarball import ExtractedTarball
-from eve_ingest.ducklake.raw_tables import (
-    RawDuckLakeProvenanceTable,
-    RawDuckLakeTable,
+from eve_ingest.sources.everef.market_history import build_storage_backend
+from eve_ingest.sources.everef.reference_client import (
+    DEFAULT_REFERENCE_HISTORY_START_DATE,
+    DatedReferenceArchive,
+    EverefReferenceClient,
 )
-from eve_ingest.publication.prepared_source import PreparedReferenceTableSource
-from eve_ingest.publication.runner import run_dataset_pipeline
-from eve_ingest.publication.specs import (
-    DatasetPublisherSpec,
-    ReplaceReferenceTables,
-    StaticScope,
+from eve_ingest.storage import (
+    REFERENCE_ARCHIVES_INDEX_KEY,
+    StorageBackend,
+    reference_original_key,
 )
-from eve_ingest.raw_objects import AcquiredRawObject, RawObjectRequest, UpdateMode
-from eve_ingest.sources.everef.discovery import EVEREF_BASE
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from eve_ingest.cli.config import EverefReferencesCliConfig
-    from eve_ingest.publication.context import PublishContext
-    from eve_ingest.publication.results import PublishResult
 
 logger = logging.getLogger(__name__)
 
-
-_REFERENCE_TABLES: dict[str, RawDuckLakeTable] = {
-    "types": RawDuckLakeTable.REFERENCE_TYPES,
-    "regions": RawDuckLakeTable.REFERENCE_REGIONS,
-    "groups": RawDuckLakeTable.REFERENCE_GROUPS,
-    "categories": RawDuckLakeTable.REFERENCE_CATEGORIES,
-    "market_groups": RawDuckLakeTable.REFERENCE_MARKET_GROUPS,
-}
-
-_REFERENCE_ID_FIELDS: dict[str, str] = {
-    "types": "type_id",
-    "regions": "region_id",
-    "groups": "group_id",
-    "categories": "category_id",
-    "market_groups": "market_group_id",
-}
-
-PUBLISHER_SPEC = DatasetPublisherSpec(
-    dataset_name="reference-data",
-    update_mode=UpdateMode.MUTABLE,
-    data_tables=tuple(_REFERENCE_TABLES.values()),
-    provenance_tables=(RawDuckLakeProvenanceTable.REFERENCE_OBJECTS,),
-    write_policy=ReplaceReferenceTables(),
-    publication_scope=StaticScope("raw:references:full_extract"),
-)
+TimeBasis = Literal["build_time", "archive_date"]
+_VALID_TIME_BASES: frozenset[str] = frozenset({"build_time", "archive_date"})
 
 
-def _english_text(value: object) -> str | None:
-    if not isinstance(value, Mapping):
-        return None
-    english_value = cast("Mapping[str, Any]", value).get("en")
-    return english_value if isinstance(english_value, str) else None
+class ReferenceArchiveValidationError(ValueError):
+    """Raised when a downloaded Everef reference-data archive fails integrity or metadata checks."""
 
 
-def _project_type_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "type_id": record.get("type_id"),
-        "name_en": _english_text(record.get("name")),
-        "description_en": _english_text(record.get("description")),
-        "group_id": record.get("group_id"),
-        "category_id": record.get("category_id"),
-        "market_group_id": record.get("market_group_id"),
-        "published": record.get("published"),
-        "volume": record.get("volume"),
-        "icon_id": record.get("icon_id"),
-        "meta_group_id": record.get("meta_group_id"),
-    }
+@dataclass(frozen=True)
+class VerifiedReferenceArchive:
+    members: tuple[str, ...]
+    source_build_time: str | None
+    time_basis: TimeBasis
 
 
-def _project_group_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "group_id": record.get("group_id"),
-        "name_en": _english_text(record.get("name")),
-        "category_id": record.get("category_id"),
-        "published": record.get("published"),
-        "icon_id": record.get("icon_id"),
-    }
+@dataclass(frozen=True)
+class ReferenceArchiveIndexEntry:
+    extract_hash: str
+    filename: str
+    etag: str | None
+    size: int
+    source_build_time: str | None
+    archive_date: str
+    time_basis: TimeBasis
+    members: tuple[str, ...]
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "extract_hash": self.extract_hash,
+            "filename": self.filename,
+            "etag": self.etag,
+            "size": self.size,
+            "source_build_time": self.source_build_time,
+            "archive_date": self.archive_date,
+            "time_basis": self.time_basis,
+            "members": list(self.members),
+        }
 
-def _project_category_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "category_id": record.get("category_id"),
-        "name_en": _english_text(record.get("name")),
-        "published": record.get("published"),
-        "icon_id": record.get("icon_id"),
-    }
+    @classmethod
+    def from_dict(cls, date_key: str, raw: Mapping[str, Any]) -> ReferenceArchiveIndexEntry:
+        parsed_key = _parse_canonical_iso_date(date_key, label="archives.json date key")
 
+        extract_hash = raw.get("extract_hash")
+        if not isinstance(extract_hash, str):
+            raise ValueError(f"archives.json entry {date_key} has invalid extract_hash: {extract_hash!r}")
+        reference_original_key(extract_hash)
 
-def _project_region_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "region_id": record.get("region_id"),
-        "name_en": _english_text(record.get("name")),
-        "description_en": _english_text(record.get("description")),
-        "universe_id": record.get("universe_id"),
-        "faction_id": record.get("faction_id"),
-        "wormhole_class_id": record.get("wormhole_class_id"),
-    }
+        filename = raw.get("filename")
+        if not isinstance(filename, str) or not filename.strip():
+            raise ValueError(f"archives.json entry {date_key} must have a non-empty filename")
 
+        etag = raw.get("etag")
+        if etag is not None and not isinstance(etag, str):
+            raise ValueError(f"archives.json entry {date_key} has invalid etag: {etag!r}")
 
-def _project_market_group_record(record: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "market_group_id": record.get("market_group_id"),
-        "name_en": _english_text(record.get("name")),
-        "description_en": _english_text(record.get("description")),
-        "parent_group_id": record.get("parent_group_id"),
-        "has_types": record.get("has_types"),
-        "icon_id": record.get("icon_id"),
-    }
+        size = raw.get("size")
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError(f"archives.json entry {date_key} has invalid size: {size!r}")
 
+        archive_date = raw.get("archive_date")
+        if not isinstance(archive_date, str) or archive_date != parsed_key:
+            raise ValueError(f"archives.json entry {date_key} archive_date mismatch: {archive_date!r}")
 
-_REFERENCE_PROJECTORS: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
-    "types": _project_type_record,
-    "regions": _project_region_record,
-    "groups": _project_group_record,
-    "categories": _project_category_record,
-    "market_groups": _project_market_group_record,
-}
+        time_basis = raw.get("time_basis")
+        if not isinstance(time_basis, str) or time_basis not in _VALID_TIME_BASES:
+            raise ValueError(f"archives.json entry {date_key} has invalid time_basis: {time_basis!r}")
 
-
-def discover_objects(config: EverefReferencesCliConfig) -> list[RawObjectRequest]:
-    return [
-        RawObjectRequest(
-            source_url=f"{EVEREF_BASE}/reference-data/reference-data-latest.tar.xz",
-            identity_key={"source_date": "latest"},
-        )
-    ]
-
-
-def _parse_json_to_table(member_path: str, archive_name: str) -> pa.Table:
-    with open(member_path) as f:
-        data = json.load(f)
-
-    filename = archive_name.removesuffix(".json")
-    projector = _REFERENCE_PROJECTORS.get(filename)
-    id_field = _REFERENCE_ID_FIELDS.get(filename)
-    if projector is None or id_field is None:
-        logger.warning("No projection configured for archive member=%s", archive_name)
-        return pa.Table.from_pydict({})
-
-    if not isinstance(data, dict) or not data:
-        logger.warning("Empty or non-keyed JSON in archive member=%s", archive_name)
-        return pa.Table.from_pydict({})
-
-    rows: list[dict[str, Any]] = []
-    mismatch_count = 0
-    for record_key, record_value in data.items():
-        if not isinstance(record_value, Mapping):
-            logger.warning(
-                "Skipping non-object reference record archive_member=%s record_key=%s",
-                archive_name,
-                record_key,
+        source_build_time = raw.get("source_build_time")
+        if time_basis == "build_time":
+            source_build_time = _parse_iso_utc_timestamp(
+                source_build_time,
+                field_name=f"archives.json[{date_key}].source_build_time",
             )
-            continue
+            typed_time_basis: TimeBasis = "build_time"
+        else:
+            if source_build_time is not None:
+                raise ValueError(
+                    f"archives.json entry {date_key} must have source_build_time=null when time_basis='archive_date'"
+                )
+            typed_time_basis = "archive_date"
 
-        record_id = record_value.get(id_field)
-        if record_id is None or str(record_id) != str(record_key):
-            mismatch_count += 1
-            logger.warning(
-                "Reference id mismatch archive_member=%s record_key=%s id_field=%s record_id=%r",
-                archive_name,
-                record_key,
-                id_field,
-                record_id,
-            )
+        raw_members = raw.get("members")
+        if not isinstance(raw_members, list) or not all(isinstance(m, str) and m for m in raw_members):
+            raise ValueError(f"archives.json entry {date_key} must have a list of non-empty member names")
 
-        rows.append(projector(record_value))
-
-    if not rows:
-        logger.warning("No projected rows in archive member=%s", archive_name)
-        return pa.Table.from_pydict({})
-
-    if mismatch_count > 0:
-        logger.warning(
-            "Reference invariant warnings archive_member=%s id_field=%s mismatch_count=%d",
-            archive_name,
-            id_field,
-            mismatch_count,
+        return cls(
+            extract_hash=extract_hash,
+            filename=filename,
+            etag=etag,
+            size=size,
+            source_build_time=source_build_time,
+            archive_date=archive_date,
+            time_basis=typed_time_basis,
+            members=tuple(raw_members),
         )
 
-    return pa.Table.from_pylist(rows)
+
+@dataclass
+class ReferenceAcquisitionSummary:
+    discovered_archives: int = 0
+    skipped_archives: list[str] = field(default_factory=list)
+    retained_archives: dict[str, str] = field(default_factory=dict)
+    deduplicated_archives: list[str] = field(default_factory=list)
+    failed_archives: dict[str, str] = field(default_factory=dict)
 
 
-def _prepare_reference_archive(
+@dataclass(frozen=True)
+class _AcquiredArchiveResult:
+    index_entry: ReferenceArchiveIndexEntry
+    fetched_at: datetime
+    deduplicated: bool
+
+
+class _HashLockPool:
+    """Per-SHA-256 lock registry so concurrent workers do not upload duplicate identical blobs."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
+
+    def lock_for(self, extract_hash: str) -> threading.Lock:
+        with self._guard:
+            lock = self._locks.get(extract_hash)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[extract_hash] = lock
+            return lock
+
+
+def _parse_canonical_iso_date(raw_value: object, *, label: str) -> str:
+    if not isinstance(raw_value, str):
+        raise ValueError(f"{label} must be a YYYY-MM-DD string, got {raw_value!r}")
+    try:
+        parsed = date.fromisoformat(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"{label} is not a valid ISO date: {raw_value!r}") from exc
+    if parsed.isoformat() != raw_value:
+        raise ValueError(f"{label} must be canonical YYYY-MM-DD, got {raw_value!r}")
+    return raw_value
+
+
+def _parse_iso_utc_timestamp(raw_value: object, *, field_name: str) -> str:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise ReferenceArchiveValidationError(f"{field_name} must be a non-empty ISO-8601 UTC timestamp")
+    text = raw_value.strip()
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ReferenceArchiveValidationError(f"{field_name} is not a valid ISO-8601 timestamp: {raw_value!r}") from exc
+    if parsed.tzinfo is None:
+        raise ReferenceArchiveValidationError(f"{field_name} must include a timezone offset: {raw_value!r}")
+    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _normalize_member_name(raw_name: str) -> str:
+    posix = PurePosixPath(raw_name).as_posix()
+    while posix.startswith("./"):
+        posix = posix[2:]
+    return posix.lstrip("/")
+
+
+def verify_reference_archive(archive_path: Path) -> VerifiedReferenceArchive:
+    """Verify a .tar.xz reference archive in job-local scratch and inspect its metadata."""
+    try:
+        with tarfile.open(archive_path, mode="r:xz") as tar:
+            members = tar.getmembers()
+            file_members: dict[str, tarfile.TarInfo] = {}
+            for member in members:
+                if not member.isfile():
+                    continue
+                normalized = _normalize_member_name(member.name)
+                if normalized:
+                    file_members[normalized] = member
+
+            sorted_names = tuple(sorted(file_members))
+            json_names = [name for name in sorted_names if name.endswith(".json")]
+            if not json_names:
+                raise ReferenceArchiveValidationError(
+                    f"Reference archive {archive_path.name} contains no .json members"
+                )
+
+            source_build_time: str | None = None
+            time_basis: TimeBasis = "archive_date"
+
+            meta_member = file_members.get("meta.json")
+            if meta_member is not None:
+                extracted = tar.extractfile(meta_member)
+                if extracted is None:
+                    raise ReferenceArchiveValidationError(
+                        f"Unable to read meta.json from reference archive {archive_path.name}"
+                    )
+                raw_meta = extracted.read()
+                try:
+                    meta_payload = json.loads(raw_meta.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ReferenceArchiveValidationError(
+                        f"Malformed meta.json in reference archive {archive_path.name}: {exc}"
+                    ) from exc
+
+                if not isinstance(meta_payload, dict):
+                    raise ReferenceArchiveValidationError(
+                        f"meta.json in {archive_path.name} must be a JSON object, got {type(meta_payload).__name__}"
+                    )
+
+                if "build_time" in meta_payload and meta_payload["build_time"] is not None:
+                    source_build_time = _parse_iso_utc_timestamp(
+                        meta_payload["build_time"],
+                        field_name="meta.json build_time",
+                    )
+                    time_basis = "build_time"
+
+            return VerifiedReferenceArchive(
+                members=sorted_names,
+                source_build_time=source_build_time,
+                time_basis=time_basis,
+            )
+    except ReferenceArchiveValidationError:
+        raise
+    except (tarfile.TarError, lzma.LZMAError, EOFError, OSError) as exc:
+        raise ReferenceArchiveValidationError(
+            f"Corrupt or unreadable reference archive {archive_path.name}: {exc}"
+        ) from exc
+
+
+def load_reference_archives_index(storage: StorageBackend) -> dict[str, ReferenceArchiveIndexEntry]:
+    """Read the dated reference archive index from durable storage."""
+    raw = storage.read_bytes(REFERENCE_ARCHIVES_INDEX_KEY)
+    if raw is None:
+        return {}
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Reference archive index is not valid UTF-8 JSON: {exc}") from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError(f"Reference archive index must be a JSON object, got {type(payload).__name__}")
+
+    raw_archives = payload.get("archives")
+    if not isinstance(raw_archives, dict):
+        raise ValueError(
+            f"Reference archive index must contain an 'archives' object, got {type(raw_archives).__name__}"
+        )
+
+    entries: dict[str, ReferenceArchiveIndexEntry] = {}
+    for date_key, raw_entry in raw_archives.items():
+        if not isinstance(raw_entry, dict):
+            raise ValueError(
+                f"Reference archive index entry for {date_key!r} must be a JSON object, got {type(raw_entry).__name__}"
+            )
+        entries[date_key] = ReferenceArchiveIndexEntry.from_dict(date_key, raw_entry)
+    return entries
+
+
+def save_reference_archives_index(
+    storage: StorageBackend,
+    archives: Mapping[str, ReferenceArchiveIndexEntry],
+) -> None:
+    """Persist the dated reference archive index as deterministic sorted UTF-8 JSON."""
+    payload = {
+        "archives": {date_key: archives[date_key].to_dict() for date_key in sorted(archives)},
+    }
+    serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    storage.write_bytes(REFERENCE_ARCHIVES_INDEX_KEY, serialized.encode("utf-8"))
+
+
+def acquire_reference_archives(
     *,
-    raw_object: AcquiredRawObject,
-) -> list[PreparedReferenceTableSource]:
-    # Ownership: this helper does NOT own the ExitStack or DuckDB temp views.
-    # It parses the archive and returns prepared source descriptors.
-    # The caller (publish_one) passes them to the publication layer
-    # (PublicationService.replace_tables), which owns the ExitStack for
-    # Arrow temp-view registration and the DuckDB transaction lifecycle.
-    prepared_members: list[PreparedReferenceTableSource] = []
-    total_rows = 0
+    storage: StorageBackend,
+    client: EverefReferenceClient,
+    history: bool = False,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    download_workers: int = 1,
+    scratch_root: Path | None = None,
+) -> ReferenceAcquisitionSummary:
+    """Acquire raw dated Everef reference-data archives to durable S3 or --local storage."""
+    if download_workers < 1:
+        raise ValueError("download_workers must be at least 1")
 
-    with ExtractedTarball(raw_object.path) as archive:
-        json_members = list(archive.iter_json_files())
-        if not json_members:
-            logger.warning(
-                "No JSON files found in archive identity_key=%s path=%s",
-                raw_object.identity_key,
-                raw_object.path,
+    if not history and (start_date is not None or end_date is not None):
+        raise ValueError("start_date and end_date require history=True")
+
+    effective_start: date | None = None
+    if history:
+        effective_start = start_date if start_date is not None else DEFAULT_REFERENCE_HISTORY_START_DATE
+        if end_date is not None and effective_start > end_date:
+            raise ValueError("start_date must be on or before end_date")
+
+    archives = load_reference_archives_index(storage)
+    summary = ReferenceAcquisitionSummary()
+
+    candidates = (
+        client.list_dated_archives(start_date=effective_start, end_date=end_date)
+        if history
+        else [client.get_latest_dated_archive()]
+    )
+    summary.discovered_archives = len(candidates)
+
+    to_fetch: list[DatedReferenceArchive] = []
+    for entry in candidates:
+        date_str = entry.archive_date.isoformat()
+        existing = archives.get(date_str)
+        if (
+            existing is not None
+            and entry.etag is not None
+            and existing.etag == entry.etag
+            and storage.exists(reference_original_key(existing.extract_hash))
+        ):
+            logger.info(
+                "Skipping already retained reference archive archive_date=%s extract_hash=%s etag=%s",
+                date_str,
+                existing.extract_hash,
+                existing.etag,
             )
-            raise ValueError("no JSON files in archive")
+            summary.skipped_archives.append(date_str)
+            continue
+        to_fetch.append(entry)
+
+    hash_locks = _HashLockPool()
+
+    def _record_result(entry: DatedReferenceArchive, result: _AcquiredArchiveResult) -> None:
+        date_str = entry.archive_date.isoformat()
+        next_archives = dict(archives)
+        next_archives[date_str] = result.index_entry
+        save_reference_archives_index(storage, next_archives)
+        archives[date_str] = result.index_entry
+        summary.retained_archives[date_str] = result.index_entry.extract_hash
+        if result.deduplicated:
+            summary.deduplicated_archives.append(date_str)
 
         logger.info(
-            "Reference archive summary source_date=%s member_count=%d first=%s last=%s",
-            raw_object.identity_key.get("source_date"),
-            len(json_members),
-            json_members[0].archive_name,
-            json_members[-1].archive_name,
+            "Retained reference archive archive_date=%s fetched_at=%s extract_hash=%s time_basis=%s "
+            "source_build_time=%s member_count=%d bytes=%d deduplicated=%s",
+            date_str,
+            result.fetched_at.isoformat().replace("+00:00", "Z"),
+            result.index_entry.extract_hash,
+            result.index_entry.time_basis,
+            result.index_entry.source_build_time,
+            len(result.index_entry.members),
+            result.index_entry.size,
+            result.deduplicated,
         )
 
-        member_success = 0
-        member_failed = 0
-        for member in json_members:
+    if download_workers == 1 or len(to_fetch) <= 1:
+        for entry in to_fetch:
+            date_str = entry.archive_date.isoformat()
             try:
-                prepared_member = _prepare_member_source(str(member.path), member.archive_name)
-                member_success += 1
-                if prepared_member is not None:
-                    prepared_members.append(prepared_member)
-                    total_rows += prepared_member.arrow_table.num_rows
-            except Exception:
-                logger.exception("Failed to process archive_member=%s", member.archive_name)
-                member_failed += 1
-                break
+                result = _acquire_single_archive(
+                    entry=entry,
+                    storage=storage,
+                    client=client,
+                    hash_locks=hash_locks,
+                    scratch_root=scratch_root,
+                )
+                _record_result(entry, result)
+            except Exception as exc:
+                logger.exception("Failed reference archive acquisition archive_date=%s url=%s", date_str, entry.url)
+                summary.failed_archives[date_str] = str(exc)
+    else:
+        with ThreadPoolExecutor(max_workers=download_workers) as executor:
+            future_to_entry = {
+                executor.submit(
+                    _acquire_single_archive,
+                    entry=entry,
+                    storage=storage,
+                    client=client,
+                    hash_locks=hash_locks,
+                    scratch_root=scratch_root,
+                ): entry
+                for entry in to_fetch
+            }
+            for future in as_completed(future_to_entry):
+                entry = future_to_entry[future]
+                date_str = entry.archive_date.isoformat()
+                try:
+                    result = future.result()
+                    _record_result(entry, result)
+                except Exception as exc:
+                    logger.exception("Failed reference archive acquisition archive_date=%s url=%s", date_str, entry.url)
+                    summary.failed_archives[date_str] = str(exc)
 
-        logger.info(
-            "Reference archive result source_date=%s member_success=%d member_failed=%d prepared_tables=%d total_rows=%d",
-            raw_object.identity_key.get("source_date"),
-            member_success,
-            member_failed,
-            len(prepared_members),
-            total_rows,
+    logger.info(
+        "Reference archive acquisition summary storage=%s history=%s discovered=%d skipped=%d retained=%d deduplicated=%d failed=%d",
+        storage.describe(),
+        history,
+        summary.discovered_archives,
+        len(summary.skipped_archives),
+        len(summary.retained_archives),
+        len(summary.deduplicated_archives),
+        len(summary.failed_archives),
+    )
+    return summary
+
+
+def _acquire_single_archive(
+    *,
+    entry: DatedReferenceArchive,
+    storage: StorageBackend,
+    client: EverefReferenceClient,
+    hash_locks: _HashLockPool,
+    scratch_root: Path | None,
+) -> _AcquiredArchiveResult:
+    date_str = entry.archive_date.isoformat()
+    with tempfile.TemporaryDirectory(
+        prefix=f"reference-data-{date_str}-",
+        dir=str(scratch_root) if scratch_root is not None else None,
+    ) as tmp_dir:
+        scratch = Path(tmp_dir)
+        archive_path = scratch / entry.filename
+
+        downloaded = client.download_archive(entry, archive_path)
+        verified = verify_reference_archive(archive_path)
+
+        original_key = reference_original_key(downloaded.sha256)
+        with hash_locks.lock_for(downloaded.sha256):
+            deduplicated = storage.exists(original_key)
+            if not deduplicated:
+                storage.write_file(original_key, archive_path)
+
+        index_entry = ReferenceArchiveIndexEntry(
+            extract_hash=downloaded.sha256,
+            filename=entry.filename,
+            etag=entry.etag,
+            size=downloaded.bytes_downloaded,
+            source_build_time=verified.source_build_time,
+            archive_date=date_str,
+            time_basis=verified.time_basis,
+            members=verified.members,
         )
-
-        if member_failed > 0:
-            logger.warning(
-                "Partial or failed processing success=%d failed=%d",
-                member_success,
-                member_failed,
-            )
-            raise ValueError(f"{member_failed} members failed")
-        if member_success == 0:
-            logger.error("No reference files were successfully processed")
-            raise ValueError("no members processed")
-
-    return prepared_members
-
-
-def publish_one(raw_object: AcquiredRawObject, ctx: PublishContext) -> PublishResult:
-    prepared_members = _prepare_reference_archive(
-        raw_object=raw_object,
-    )
-    return ctx.replace_reference_tables(
-        raw_object,
-        source_system="everef",
-        endpoint="reference_data",
-        source_market_date=raw_object.version.fetched_at.date(),
-        prepared_tables=prepared_members,
-        provenance_table=RawDuckLakeProvenanceTable.REFERENCE_OBJECTS,
-    )
-
-
-def _prepare_member_source(
-    member_path: str,
-    archive_name: str,
-) -> PreparedReferenceTableSource | None:
-    filename = archive_name
-    if filename.endswith(".json"):
-        filename = filename[:-5]
-
-    table_info = _REFERENCE_TABLES.get(filename)
-    if table_info is None:
-        logger.warning("Skipping unknown reference file archive_member=%s", archive_name)
-        return None
-
-    table = _parse_json_to_table(member_path, archive_name)
-    if table.num_rows == 0:
-        logger.warning("Zero-row table for archive_member=%s", archive_name)
-        return None
-
-    return PreparedReferenceTableSource(
-        raw_object=None,
-        source_system="everef",
-        endpoint="reference_data",
-        table=table_info,
-        arrow_table=table,
-    )
+        return _AcquiredArchiveResult(
+            index_entry=index_entry,
+            fetched_at=downloaded.fetched_at,
+            deduplicated=deduplicated,
+        )
 
 
 def run_pipeline(config: EverefReferencesCliConfig) -> int:
-    return run_dataset_pipeline(
-        config=config, spec=PUBLISHER_SPEC, discover_objects=discover_objects, publish_one=publish_one
-    )
+    storage = build_storage_backend(config.storage)
+    with EverefReferenceClient(
+        base_url=config.everef_base_url,
+        timeout_seconds=config.http_timeout_seconds,
+        max_retries=config.http_max_retries,
+    ) as client:
+        summary = acquire_reference_archives(
+            storage=storage,
+            client=client,
+            history=config.history,
+            start_date=config.start_date,
+            end_date=config.end_date,
+            download_workers=config.download_workers,
+        )
+    return 1 if summary.failed_archives else 0

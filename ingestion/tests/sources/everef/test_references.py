@@ -1,282 +1,617 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import logging
 import tarfile
-from typing import TYPE_CHECKING
-from unittest.mock import ANY, MagicMock, patch
+import threading
+from datetime import UTC, date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING, Any
 
-from eve_ingest.ducklake.provenance import SourceObjectProvenanceRepository
-from eve_ingest.ducklake.raw_publish import RawTablePublisher
-from eve_ingest.ducklake.raw_tables import (
-    DuckLakeWriteMetrics,
-    DuckLakeWriterMode,
-    RawDuckLakeProvenanceTable,
-    RawDuckLakeTable,
+import pytest
+from botocore.exceptions import EndpointConnectionError
+from eve_ingest.cli.config import EverefReferencesCliConfig, StorageCliConfig
+from eve_ingest.sources.everef.reference_client import (
+    DatedReferenceArchive,
+    EverefReferenceClient,
 )
-from eve_ingest.ducklake.session import DuckLakeSession
-from eve_ingest.publication.context import PublishContext
-from eve_ingest.publication.service import PublicationService
-from eve_ingest.publication.source_prep import SourcePreparationContext
-from eve_ingest.publication.specs import DatasetPublisherSpec, ReplaceReferenceTables, StaticScope
-from eve_ingest.raw_objects import UpdateMode
 from eve_ingest.sources.everef.reference_data import (
-    PUBLISHER_SPEC,
-    _parse_json_to_table,
-    discover_objects,
-    publish_one,
+    ReferenceArchiveValidationError,
+    acquire_reference_archives,
+    load_reference_archives_index,
+    run_pipeline,
+    verify_reference_archive,
 )
-from tests.sources.everef.conftest import make_cache_result
+from eve_ingest.storage import (
+    REFERENCE_ARCHIVES_INDEX_KEY,
+    LocalFilesystemStorage,
+    reference_original_key,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from types import TracebackType
 
 
-def test_publisher_spec_declares_reference_mutations() -> None:
-    assert PUBLISHER_SPEC.dataset_name == "reference-data"
-    assert PUBLISHER_SPEC.update_mode is UpdateMode.MUTABLE
-    assert PUBLISHER_SPEC.data_tables == (
-        RawDuckLakeTable.REFERENCE_TYPES,
-        RawDuckLakeTable.REFERENCE_REGIONS,
-        RawDuckLakeTable.REFERENCE_GROUPS,
-        RawDuckLakeTable.REFERENCE_CATEGORIES,
-        RawDuckLakeTable.REFERENCE_MARKET_GROUPS,
-    )
-    assert PUBLISHER_SPEC.provenance_tables == (RawDuckLakeProvenanceTable.REFERENCE_OBJECTS,)
-    assert isinstance(PUBLISHER_SPEC, DatasetPublisherSpec)
-    assert isinstance(PUBLISHER_SPEC.write_policy, ReplaceReferenceTables)
-    assert PUBLISHER_SPEC.scope_for({"source_date": "latest"}) == "raw:references:full_extract"
+def make_reference_tar_xz(members: dict[str, str | bytes]) -> bytes:
+    """Create a compressed .tar.xz archive in memory from member payloads."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+        for name, content in members.items():
+            raw = content.encode("utf-8") if isinstance(content, str) else content
+            info = tarfile.TarInfo(name=name)
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+    return buf.getvalue()
 
 
-class TestBuildRawObjectRequests:
-    def test_single_object(self) -> None:
-        objects = discover_objects(MagicMock())
-        assert len(objects) == 1
+class EverefReferenceFixtureServer:
+    """In-process HTTP server serving Everef reference-data JSON indexes and .tar.xz archives."""
 
-        obj = objects[0]
-        assert obj.source_url == "https://data.everef.net/reference-data/reference-data-latest.tar.xz"
-        assert obj.identity_key == {"source_date": "latest"}
+    def __init__(
+        self,
+        *,
+        year_files: dict[int, list[dict[str, Any]]],
+        archives: dict[str, bytes],
+        extra_directories: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.year_files = year_files
+        self.archives = archives
+        self.extra_directories = extra_directories or []
+        self.requested_paths: list[str] = []
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> EverefReferenceFixtureServer:
+        fixture = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                with fixture._lock:
+                    fixture.requested_paths.append(self.path)
+
+                if self.path == "/reference-data/history/index.json":
+                    directories = [
+                        {
+                            "name": str(year),
+                            "index_url": f"https://data.everef.net/reference-data/history/{year}/index.json",
+                        }
+                        for year in sorted(fixture.year_files)
+                    ]
+                    directories.extend(fixture.extra_directories)
+                    body = json.dumps(
+                        {
+                            "path": "reference-data/history",
+                            "directories": directories,
+                            "files": [],
+                        }
+                    ).encode("utf-8")
+                    self._send(200, "application/json", body)
+                    return
+
+                for year, files in fixture.year_files.items():
+                    if self.path == f"/reference-data/history/{year}/index.json":
+                        body = json.dumps(
+                            {
+                                "path": f"reference-data/history/{year}",
+                                "directories": [],
+                                "files": files,
+                            }
+                        ).encode("utf-8")
+                        self._send(200, "application/json", body)
+                        return
+
+                if self.path in fixture.archives:
+                    self._send(200, "application/x-xz", fixture.archives[self.path])
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+            def _send(self, status: int, content_type: str, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 
 
-class TestParseJsonToTable:
-    def test_parses_keyed_object(self, tmp_path: Path) -> None:
-        member_path = tmp_path / "types.json"
-        data = {
-            "1": {
-                "type_id": 1,
-                "name": {"en": "foo", "de": "fuu"},
-                "description": {"en": "foo desc"},
-                "group_id": 10,
-                "category_id": 20,
-                "market_group_id": 30,
-                "published": True,
-                "mass": 99.0,
-                "packaged_volume": 10.0,
-                "portion_size": 1,
-                "volume": 5.0,
-                "icon_id": 40,
-                "meta_group_id": 50,
-            },
-            "2": {
-                "type_id": 2,
-                "name": {"en": "bar"},
-                "group_id": 11,
-                "category_id": 21,
-                "published": False,
-                "portion_size": 1,
-            },
+def _index_file_entry(year: int, date_str: str, payload: bytes, *, etag: str | None = None) -> dict[str, Any]:
+    filename = f"reference-data-{date_str}.tar.xz"
+    return {
+        "name": filename,
+        # Deliberately point at production host to prove the client rewrites against self.base_url.
+        "url": f"https://data.everef.net/reference-data/history/{year}/{filename}",
+        "size": len(payload),
+        "etag": etag if etag is not None else hashlib.md5(payload).hexdigest(),
+        "last_modified": f"{date_str}T12:00:00Z",
+    }
+
+
+class TestEverefReferenceClient:
+    def test_lists_dated_archives_across_years_with_bounds_and_rewrites_urls(self, tmp_path: Path) -> None:
+        a_2023 = make_reference_tar_xz({"types.json": json.dumps({"1": {"type_id": 1}})})
+        a_2024_a = make_reference_tar_xz({"types.json": json.dumps({"2": {"type_id": 2}})})
+        a_2024_b = make_reference_tar_xz({"types.json": json.dumps({"3": {"type_id": 3}})})
+        a_2026 = make_reference_tar_xz({"types.json": json.dumps({"4": {"type_id": 4}})})
+
+        year_files = {
+            2023: [
+                _index_file_entry(2023, "2023-04-29", a_2023, etag='"etag-2023"'),
+                {"name": "README.txt", "url": "https://data.everef.net/ignore", "size": 10},
+            ],
+            2024: [
+                _index_file_entry(2024, "2024-06-15", a_2024_b, etag="etag-2024-b"),
+                _index_file_entry(2024, "2024-01-10", a_2024_a, etag="etag-2024-a"),
+            ],
+            2026: [_index_file_entry(2026, "2026-11-26", a_2026, etag="etag-2026")],
         }
-        member_path.write_text(json.dumps(data))
-
-        table = _parse_json_to_table(str(member_path), "types.json")
-
-        assert len(table) == 2
-        assert "type_id" in table.column_names
-        assert "name_en" in table.column_names
-        assert "description_en" in table.column_names
-        assert "group_id" in table.column_names
-        assert table.column("name_en")[0].as_py() == "foo"
-        assert table.column("description_en")[0].as_py() == "foo desc"
-        assert table.column("market_group_id")[0].as_py() == 30
-        assert table.column("published")[1].as_py() is False
-        assert "mass" not in table.column_names
-        assert "packaged_volume" not in table.column_names
-        assert "portion_size" not in table.column_names
-
-    def test_parses_without_provenance(self, tmp_path: Path) -> None:
-        member_path = tmp_path / "regions.json"
-        data = {
-            "10000001": {
-                "region_id": 10000001,
-                "name": {"en": "The Forge"},
-                "description": {"en": "Trade hub region"},
-                "universe_id": "eve",
-                "faction_id": 500001,
-                "wormhole_class_id": 7,
-            }
+        archives = {
+            "/reference-data/history/2023/reference-data-2023-04-29.tar.xz": a_2023,
+            "/reference-data/history/2024/reference-data-2024-01-10.tar.xz": a_2024_a,
+            "/reference-data/history/2024/reference-data-2024-06-15.tar.xz": a_2024_b,
+            "/reference-data/history/2026/reference-data-2026-11-26.tar.xz": a_2026,
         }
-        member_path.write_text(json.dumps(data))
 
-        table = _parse_json_to_table(str(member_path), "regions.json")
+        with (
+            EverefReferenceFixtureServer(
+                year_files=year_files,
+                archives=archives,
+                extra_directories=[{"name": "misc"}],
+            ) as server,
+            EverefReferenceClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            assert client.history_index_url() == f"{server.base_url}/reference-data/history/index.json"
+            assert client.year_index_url(2024) == f"{server.base_url}/reference-data/history/2024/index.json"
 
-        assert "region_id" in table.column_names
-        assert "name_en" in table.column_names
-        assert "_source_url" not in table.column_names
-        assert "_source_archive_member" not in table.column_names
-        assert "_ingested_at" not in table.column_names
+            bounded = client.list_dated_archives(start_date=date(2024, 1, 1), end_date=date(2024, 12, 31))
+            assert [e.archive_date for e in bounded] == [date(2024, 1, 10), date(2024, 6, 15)]
+            assert bounded[0].url == f"{server.base_url}/reference-data/history/2024/reference-data-2024-01-10.tar.xz"
+            assert "/reference-data/history/2023/index.json" not in server.requested_paths
+            assert "/reference-data/history/2026/index.json" not in server.requested_paths
 
-    def test_empty_object_returns_empty_table(self, tmp_path: Path) -> None:
-        member_path = tmp_path / "empty.json"
-        member_path.write_text("{}")
+            latest = client.get_latest_dated_archive()
+            assert latest == DatedReferenceArchive(
+                archive_date=date(2026, 11, 26),
+                filename="reference-data-2026-11-26.tar.xz",
+                url=f"{server.base_url}/reference-data/history/2026/reference-data-2026-11-26.tar.xz",
+                etag="etag-2026",
+                size=len(a_2026),
+                last_modified="2026-11-26T12:00:00Z",
+            )
 
-        table = _parse_json_to_table(str(member_path), "empty.json")
+            dest = tmp_path / "downloaded.tar.xz"
+            dl = client.download_archive(latest, dest)
+            assert dl.sha256 == hashlib.sha256(a_2026).hexdigest()
+            assert dl.bytes_downloaded == len(a_2026)
+            assert dl.fetched_at.tzinfo is UTC
+            assert dest.read_bytes() == a_2026
 
-        assert table.num_rows == 0
+    def test_get_latest_falls_back_when_newest_year_directory_is_empty(self) -> None:
+        a_2025 = make_reference_tar_xz({"types.json": "{}"})
+        with (
+            EverefReferenceFixtureServer(
+                year_files={
+                    2025: [_index_file_entry(2025, "2025-12-31", a_2025, etag="etag-2025")],
+                    2026: [],
+                },
+                archives={"/reference-data/history/2025/reference-data-2025-12-31.tar.xz": a_2025},
+            ) as server,
+            EverefReferenceClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            latest = client.get_latest_dated_archive()
+            assert latest.archive_date == date(2025, 12, 31)
 
-    def test_non_keyed_list_returns_empty_table(self, tmp_path: Path) -> None:
-        member_path = tmp_path / "obj.json"
-        member_path.write_text("[]")
 
-        table = _parse_json_to_table(str(member_path), "obj.json")
-
-        assert table.num_rows == 0
-
-    def test_market_groups_projection(self, tmp_path: Path) -> None:
-        member_path = tmp_path / "market_groups.json"
-        data = {
-            "1857": {
-                "market_group_id": 1857,
-                "name": {"en": "Minerals"},
-                "description": {"en": "Mined goods"},
-                "parent_group_id": 533,
-                "has_types": True,
-                "icon_id": 404,
-                "child_market_group_ids": [1, 2],
-                "type_ids": [34],
-            }
-        }
-        member_path.write_text(json.dumps(data))
-
-        table = _parse_json_to_table(str(member_path), "market_groups.json")
-
-        assert table.num_rows == 1
-        assert table.column("market_group_id")[0].as_py() == 1857
-        assert table.column("name_en")[0].as_py() == "Minerals"
-        assert table.column("parent_group_id")[0].as_py() == 533
-        assert table.column("has_types")[0].as_py() is True
-        assert "child_market_group_ids" not in table.column_names
-        assert "type_ids" not in table.column_names
-
-    def test_warns_on_id_mismatch(self, tmp_path: Path) -> None:
-        member_path = tmp_path / "types.json"
-        member_path.write_text(
-            json.dumps(
-                {"1": {"type_id": 2, "name": {"en": "foo"}, "group_id": 10, "category_id": 20, "published": True}}
+class TestVerifyReferenceArchive:
+    def test_accepts_full_archive_with_meta_build_time(self, tmp_path: Path) -> None:
+        archive = tmp_path / "reference-data-2026-11-26.tar.xz"
+        archive.write_bytes(
+            make_reference_tar_xz(
+                {
+                    "./types.json": json.dumps({"34": {"type_id": 34}}),
+                    "blueprints.json": json.dumps({}),
+                    "meta.json": json.dumps({"build_time": "2026-11-26T12:28:19+00:00"}),
+                }
             )
         )
 
-        with patch("eve_ingest.sources.everef.reference_data.logger.warning") as mock_warning:
-            table = _parse_json_to_table(str(member_path), "types.json")
+        verified = verify_reference_archive(archive)
+        assert verified.members == ("blueprints.json", "meta.json", "types.json")
+        assert verified.source_build_time == "2026-11-26T12:28:19Z"
+        assert verified.time_basis == "build_time"
 
-        assert table.num_rows == 1
-        mock_warning.assert_any_call(
-            "Reference id mismatch archive_member=%s record_key=%s id_field=%s record_id=%r",
-            "types.json",
-            "1",
-            "type_id",
-            2,
+    def test_accepts_partial_pre_2023_06_18_archive_without_meta_json(self, tmp_path: Path) -> None:
+        archive = tmp_path / "reference-data-2023-04-29.tar.xz"
+        archive.write_bytes(make_reference_tar_xz({"types.json": json.dumps({"34": {"type_id": 34}})}))
+
+        verified = verify_reference_archive(archive)
+        assert verified.members == ("types.json",)
+        assert verified.source_build_time is None
+        assert verified.time_basis == "archive_date"
+
+    def test_falls_back_to_archive_date_when_meta_lacks_build_time(self, tmp_path: Path) -> None:
+        archive = tmp_path / "reference-data-2023-07-01.tar.xz"
+        archive.write_bytes(
+            make_reference_tar_xz(
+                {
+                    "meta.json": json.dumps({"sde": {"version": 1}}),
+                    "types.json": "{}",
+                }
+            )
         )
 
+        verified = verify_reference_archive(archive)
+        assert verified.source_build_time is None
+        assert verified.time_basis == "archive_date"
 
-def _write_reference_archive(path: Path, members: dict[str, object]) -> None:
-    source_dir = path.parent / "archive_members"
-    source_dir.mkdir()
-    for name, payload in members.items():
-        (source_dir / name).write_text(json.dumps(payload))
+    def test_rejects_corrupt_archive(self, tmp_path: Path) -> None:
+        archive = tmp_path / "corrupt.tar.xz"
+        archive.write_bytes(b"definitely-not-an-xz-tarball")
 
-    with tarfile.open(path, mode="w:xz") as archive:
-        for name in members:
-            archive.add(source_dir / name, arcname=name)
+        with pytest.raises(ReferenceArchiveValidationError, match="Corrupt or unreadable"):
+            verify_reference_archive(archive)
 
+    def test_rejects_archive_without_json_members(self, tmp_path: Path) -> None:
+        archive = tmp_path / "no-json.tar.xz"
+        archive.write_bytes(make_reference_tar_xz({"README.txt": "hello"}))
 
-def test_process_references_prepares_arrow_sources_before_ducklake_transaction(tmp_path: Path) -> None:
-    archive_path = tmp_path / "reference-data-latest.tar.xz"
-    _write_reference_archive(
-        archive_path,
-        {
-            "meta.json": {"version": 1},
-            "market_groups.json": {
-                "1857": {
-                    "market_group_id": 1857,
-                    "name": {"en": "Minerals"},
-                    "description": {"en": "Mined goods"},
-                    "parent_group_id": 533,
-                    "has_types": True,
+        with pytest.raises(ReferenceArchiveValidationError, match=r"contains no \.json members"):
+            verify_reference_archive(archive)
+
+    @pytest.mark.parametrize(
+        "meta_content",
+        [
+            "{not valid json",
+            json.dumps(["not", "an", "object"]),
+            json.dumps({"build_time": "not-a-timestamp"}),
+            json.dumps({"build_time": "2026-11-26T12:28:19"}),
+            json.dumps({"build_time": ""}),
+            json.dumps({"build_time": 12345}),
+        ],
+    )
+    def test_rejects_malformed_meta_json_or_build_time(self, tmp_path: Path, meta_content: str) -> None:
+        archive = tmp_path / "bad-meta.tar.xz"
+        archive.write_bytes(
+            make_reference_tar_xz(
+                {
+                    "meta.json": meta_content,
+                    "types.json": "{}",
                 }
-            },
-        },
-    )
-    result = make_cache_result(str(archive_path), dataset_name="reference-data", identity_key={"source_date": "latest"})
+            )
+        )
 
-    session = MagicMock(spec=DuckLakeSession)
-    session.prepare_arrow_source.return_value.__enter__.return_value = "src_market_groups"
-    session.transaction.return_value.__enter__.return_value = None
-    session.transaction.return_value.__exit__.return_value = None
+        with pytest.raises(ReferenceArchiveValidationError):
+            verify_reference_archive(archive)
 
-    raw_tables = MagicMock(spec=RawTablePublisher)
-    raw_tables.write_prepared_source.return_value = DuckLakeWriteMetrics(
-        table=RawDuckLakeTable.REFERENCE_MARKET_GROUPS,
-        mode=DuckLakeWriterMode.REPLACE_TABLE,
-        attempted_rows=1,
-        inserted_rows=1,
-        matched_rows=0,
-        replaced_rows=0,
-    )
 
-    provenance = MagicMock(spec=SourceObjectProvenanceRepository)
+class TestAcquireReferenceArchives:
+    def test_latest_mode_retains_archive_skips_unchanged_and_logs_metadata(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        payload = make_reference_tar_xz(
+            {
+                "types.json": json.dumps({"34": {"type_id": 34}}),
+                "meta.json": json.dumps({"build_time": "2026-11-26T12:28:19Z"}),
+            }
+        )
+        expected_hash = hashlib.sha256(payload).hexdigest()
 
-    spec = DatasetPublisherSpec(
-        dataset_name="reference-data",
-        update_mode=UpdateMode.MUTABLE,
-        data_tables=(
-            RawDuckLakeTable.REFERENCE_TYPES,
-            RawDuckLakeTable.REFERENCE_REGIONS,
-            RawDuckLakeTable.REFERENCE_GROUPS,
-            RawDuckLakeTable.REFERENCE_CATEGORIES,
-            RawDuckLakeTable.REFERENCE_MARKET_GROUPS,
-        ),
-        provenance_tables=(RawDuckLakeProvenanceTable.REFERENCE_OBJECTS,),
-        publication_scope=StaticScope("raw:references:full_extract"),
-        write_policy=ReplaceReferenceTables(),
-    )
+        year_files = {
+            2025: [_index_file_entry(2025, "2025-12-31", b"unused", etag="etag-old")],
+            2026: [
+                _index_file_entry(2026, "2026-11-25", b"unused", etag="etag-prev"),
+                _index_file_entry(2026, "2026-11-26", payload, etag="etag-latest"),
+            ],
+        }
+        archives = {
+            "/reference-data/history/2026/reference-data-2026-11-26.tar.xz": payload,
+        }
 
-    prep_ctx = SourcePreparationContext(session=session)
-    service = PublicationService(
-        raw_tables=raw_tables,
-        provenance=provenance,
-        session=session,
-        spec=spec,
-    )
-    ctx = PublishContext(
-        spec=spec,
-        prep_ctx=prep_ctx,
-        service=service,
-        publication_scope="raw:references:full_extract",
-    )
+        data_root = tmp_path / "local-root"
+        ref_logger = logging.getLogger("eve_ingest.sources.everef.reference_data")
+        ref_logger.addHandler(caplog.handler)
+        try:
+            with EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server:
+                config = EverefReferencesCliConfig(
+                    storage=StorageCliConfig(local=True, data_root=str(data_root)),
+                    everef_base_url=server.base_url,
+                    history=False,
+                    http_max_retries=0,
+                )
+                with caplog.at_level(logging.INFO, logger="eve_ingest.sources.everef.reference_data"):
+                    assert run_pipeline(config) == 0
 
-    outcome = publish_one(result, ctx)
+                assert "/reference-data/history/2025/index.json" not in server.requested_paths
+                assert "/reference-data/history/2026/reference-data-2026-11-26.tar.xz" in server.requested_paths
 
-    assert outcome.success is True
-    assert len(outcome.write_metrics) == 1
-    assert outcome.write_metrics[0].table is RawDuckLakeTable.REFERENCE_MARKET_GROUPS
+                # Re-running with unchanged newest dated archive + etag skips re-download.
+                server.requested_paths.clear()
+                assert run_pipeline(config) == 0
+                assert server.requested_paths == [
+                    "/reference-data/history/index.json",
+                    "/reference-data/history/2026/index.json",
+                ]
+        finally:
+            ref_logger.removeHandler(caplog.handler)
 
-    session.prepare_arrow_source.assert_called_once()
-    session.transaction.assert_called_once()
-    provenance.record_source_object.assert_called_once_with(ANY, table=RawDuckLakeProvenanceTable.REFERENCE_OBJECTS)
-    provenance.mark_parsed.assert_called_once_with(ANY, table=RawDuckLakeProvenanceTable.REFERENCE_OBJECTS)
-    provenance.mark_ingested.assert_called_once_with(ANY, table=RawDuckLakeProvenanceTable.REFERENCE_OBJECTS)
-    raw_tables.write_prepared_source.assert_called_once_with(
-        ANY,
-        source_name="src_market_groups",
-        table=RawDuckLakeTable.REFERENCE_MARKET_GROUPS,
-        mode=DuckLakeWriterMode.REPLACE_TABLE,
-    )
+        storage = LocalFilesystemStorage(data_root)
+        assert storage.read_bytes(reference_original_key(expected_hash)) == payload
+
+        raw_index = json.loads((data_root / REFERENCE_ARCHIVES_INDEX_KEY).read_text(encoding="utf-8"))
+        assert raw_index == {
+            "archives": {
+                "2026-11-26": {
+                    "archive_date": "2026-11-26",
+                    "etag": "etag-latest",
+                    "extract_hash": expected_hash,
+                    "filename": "reference-data-2026-11-26.tar.xz",
+                    "members": ["meta.json", "types.json"],
+                    "size": len(payload),
+                    "source_build_time": "2026-11-26T12:28:19Z",
+                    "time_basis": "build_time",
+                }
+            }
+        }
+        assert "fetched_at=" in caplog.text
+        assert f"extract_hash={expected_hash}" in caplog.text
+        assert "time_basis=build_time" in caplog.text
+        assert "source_build_time=2026-11-26T12:28:19Z" in caplog.text
+        assert "member_count=2" in caplog.text
+
+    def test_redownloads_when_original_blob_missing_despite_matching_etag(self, tmp_path: Path) -> None:
+        payload = make_reference_tar_xz({"types.json": "{}"})
+        expected_hash = hashlib.sha256(payload).hexdigest()
+        year_files = {2026: [_index_file_entry(2026, "2026-11-26", payload, etag="etag-1")]}
+        archives = {"/reference-data/history/2026/reference-data-2026-11-26.tar.xz": payload}
+
+        storage = LocalFilesystemStorage(tmp_path / "data")
+        with (
+            EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server,
+            EverefReferenceClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            first = acquire_reference_archives(storage=storage, client=client)
+            assert first.retained_archives == {"2026-11-26": expected_hash}
+
+            # Remove stored original; second run must detect missing blob and restore it.
+            storage.resolve_path(reference_original_key(expected_hash)).unlink()
+            server.requested_paths.clear()
+            second = acquire_reference_archives(storage=storage, client=client)
+
+        assert second.skipped_archives == []
+        assert second.retained_archives == {"2026-11-26": expected_hash}
+        assert storage.read_bytes(reference_original_key(expected_hash)) == payload
+
+    def test_history_mode_retains_partial_extracts_deduplicates_bytes_and_leaves_gaps_unfilled(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        partial_2023 = make_reference_tar_xz({"types.json": json.dumps({"34": {"type_id": 34}})})
+        full_identical = make_reference_tar_xz(
+            {
+                "types.json": json.dumps({"34": {"type_id": 34}}),
+                "blueprints.json": json.dumps({"687": {"blueprint_type_id": 687}}),
+                "meta.json": json.dumps({"build_time": "2024-01-10T08:00:00Z"}),
+            }
+        )
+        hash_partial = hashlib.sha256(partial_2023).hexdigest()
+        hash_full = hashlib.sha256(full_identical).hexdigest()
+
+        year_files = {
+            2023: [_index_file_entry(2023, "2023-04-29", partial_2023, etag="etag-2023-04-29")],
+            2024: [
+                _index_file_entry(2024, "2024-01-10", full_identical, etag="etag-2024-01-10"),
+                _index_file_entry(2024, "2024-01-12", full_identical, etag="etag-2024-01-12"),
+            ],
+        }
+        archives = {
+            "/reference-data/history/2023/reference-data-2023-04-29.tar.xz": partial_2023,
+            "/reference-data/history/2024/reference-data-2024-01-10.tar.xz": full_identical,
+            "/reference-data/history/2024/reference-data-2024-01-12.tar.xz": full_identical,
+        }
+
+        data_root = tmp_path / "data"
+        storage = LocalFilesystemStorage(data_root)
+        with (
+            EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server,
+            EverefReferenceClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            summary = acquire_reference_archives(
+                storage=storage,
+                client=client,
+                history=True,
+                start_date=date(2023, 4, 29),
+            )
+
+        assert summary.discovered_archives == 3
+        assert summary.failed_archives == {}
+        assert summary.retained_archives == {
+            "2023-04-29": hash_partial,
+            "2024-01-10": hash_full,
+            "2024-01-12": hash_full,
+        }
+        assert summary.deduplicated_archives == ["2024-01-12"]
+
+        originals_dir = data_root / "originals/everef/reference-data"
+        stored_files = sorted(p.name for p in originals_dir.iterdir())
+        assert stored_files == sorted([f"{hash_partial}.tar.xz", f"{hash_full}.tar.xz"])
+
+        loaded = load_reference_archives_index(storage)
+        assert sorted(loaded.keys()) == ["2023-04-29", "2024-01-10", "2024-01-12"]
+        assert "2024-01-11" not in loaded
+        assert loaded["2023-04-29"].members == ("types.json",)
+        assert loaded["2023-04-29"].time_basis == "archive_date"
+        assert loaded["2023-04-29"].source_build_time is None
+        assert loaded["2024-01-10"].time_basis == "build_time"
+        assert loaded["2024-01-10"].source_build_time == "2024-01-10T08:00:00Z"
+        assert loaded["2024-01-12"].extract_hash == hash_full
+
+    def test_corrupt_archive_fails_without_writing_and_continues_remaining_dates(self, tmp_path: Path) -> None:
+        good_payload = make_reference_tar_xz({"types.json": "{}"})
+        good_hash = hashlib.sha256(good_payload).hexdigest()
+        corrupt_payload = b"not-a-valid-tar-xz"
+        corrupt_hash = hashlib.sha256(corrupt_payload).hexdigest()
+
+        year_files = {
+            2024: [
+                _index_file_entry(2024, "2024-02-01", corrupt_payload, etag="etag-bad"),
+                _index_file_entry(2024, "2024-02-02", good_payload, etag="etag-good"),
+            ]
+        }
+        archives = {
+            "/reference-data/history/2024/reference-data-2024-02-01.tar.xz": corrupt_payload,
+            "/reference-data/history/2024/reference-data-2024-02-02.tar.xz": good_payload,
+        }
+
+        data_root = tmp_path / "data"
+        with EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server:
+            config = EverefReferencesCliConfig(
+                storage=StorageCliConfig(local=True, data_root=str(data_root)),
+                everef_base_url=server.base_url,
+                history=True,
+                start_date=date(2024, 2, 1),
+                end_date=date(2024, 2, 2),
+                http_max_retries=0,
+            )
+            exit_code = run_pipeline(config)
+
+        assert exit_code == 1
+        storage = LocalFilesystemStorage(data_root)
+        assert not storage.exists(reference_original_key(corrupt_hash))
+        assert storage.exists(reference_original_key(good_hash))
+        index = load_reference_archives_index(storage)
+        assert sorted(index.keys()) == ["2024-02-02"]
+
+    def test_archives_index_does_not_update_when_original_write_fails(self, tmp_path: Path) -> None:
+        payload = make_reference_tar_xz({"types.json": "{}"})
+        year_files = {2026: [_index_file_entry(2026, "2026-01-01", payload, etag="etag-1")]}
+        archives = {"/reference-data/history/2026/reference-data-2026-01-01.tar.xz": payload}
+
+        class _FailingOriginalStorage(LocalFilesystemStorage):
+            def write_file(self, key: str, src_path: Path) -> None:
+                if key.endswith(".tar.xz"):
+                    raise OSError("simulated original upload failure")
+                super().write_file(key, src_path)
+
+        storage = _FailingOriginalStorage(tmp_path / "data")
+        with (
+            EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server,
+            EverefReferenceClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            summary = acquire_reference_archives(storage=storage, client=client)
+
+        assert "2026-01-01" in summary.failed_archives
+        assert not storage.exists(REFERENCE_ARCHIVES_INDEX_KEY)
+        assert load_reference_archives_index(storage) == {}
+
+    def test_download_workers_concurrency_serializes_index_and_deduplicates_originals(self, tmp_path: Path) -> None:
+        a1 = make_reference_tar_xz({"types.json": json.dumps({"1": {"type_id": 1}})})
+        a2 = make_reference_tar_xz({"types.json": json.dumps({"2": {"type_id": 2}})})
+        a3 = a2  # duplicate bytes across two dates
+
+        h1 = hashlib.sha256(a1).hexdigest()
+        h2 = hashlib.sha256(a2).hexdigest()
+
+        year_files = {
+            2024: [
+                _index_file_entry(2024, "2024-03-01", a1, etag="e1"),
+                _index_file_entry(2024, "2024-03-02", a2, etag="e2"),
+                _index_file_entry(2024, "2024-03-03", a3, etag="e3"),
+            ]
+        }
+        archives = {
+            "/reference-data/history/2024/reference-data-2024-03-01.tar.xz": a1,
+            "/reference-data/history/2024/reference-data-2024-03-02.tar.xz": a2,
+            "/reference-data/history/2024/reference-data-2024-03-03.tar.xz": a3,
+        }
+
+        data_root = tmp_path / "data"
+        storage = LocalFilesystemStorage(data_root)
+        with (
+            EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server,
+            EverefReferenceClient(base_url=server.base_url, max_retries=0) as client,
+        ):
+            summary = acquire_reference_archives(
+                storage=storage,
+                client=client,
+                history=True,
+                start_date=date(2024, 3, 1),
+                download_workers=3,
+            )
+
+        assert summary.failed_archives == {}
+        assert summary.retained_archives == {
+            "2024-03-01": h1,
+            "2024-03-02": h2,
+            "2024-03-03": h2,
+        }
+        assert len(summary.deduplicated_archives) == 1
+        assert summary.deduplicated_archives[0] in {"2024-03-02", "2024-03-03"}
+
+        originals = sorted(p.name for p in (data_root / "originals/everef/reference-data").iterdir())
+        assert originals == sorted([f"{h1}.tar.xz", f"{h2}.tar.xz"])
+        assert sorted(load_reference_archives_index(storage).keys()) == [
+            "2024-03-01",
+            "2024-03-02",
+            "2024-03-03",
+        ]
+
+    def test_s3_failure_never_falls_back_to_local_disk(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        local_root = tmp_path / "must-stay-empty"
+        monkeypatch.setenv("EVE_MARKET_DATA_ROOT", str(local_root))
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+
+        config = EverefReferencesCliConfig(
+            storage=StorageCliConfig(
+                local=False,
+                s3_bucket="eve-market-test",
+                s3_endpoint_url="http://127.0.0.1:1",
+                s3_region="us-east-1",
+            ),
+            everef_base_url="http://127.0.0.1:1",
+            history=False,
+            http_timeout_seconds=1.0,
+            http_max_retries=0,
+        )
+
+        with pytest.raises(EndpointConnectionError):
+            run_pipeline(config)
+
+        assert not local_root.exists()

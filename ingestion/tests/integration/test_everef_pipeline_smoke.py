@@ -276,48 +276,42 @@ def test_fuzzwork_orders_pipeline_smoke(
 
 
 @pytest.mark.real_duckdb
-def test_references_pipeline_smoke(
-    monkeypatch: pytest.MonkeyPatch, shared_con: duckdb.DuckDBPyConnection, tmp_path: Path
-) -> None:
-    archive_path = tmp_path / "reference-data-latest.tar.xz"
+def test_references_pipeline_smoke(tmp_path: Path) -> None:
+    import hashlib
+
+    from eve_ingest.storage import REFERENCE_ARCHIVES_INDEX_KEY, reference_original_key
+    from tests.sources.everef.test_references import EverefReferenceFixtureServer
+
+    archive_path = tmp_path / "reference-data-2026-11-26.tar.xz"
     _write_reference_archive(archive_path)
+    payload = archive_path.read_bytes()
+    expected_hash = hashlib.sha256(payload).hexdigest()
+    data_root = tmp_path / "parquet-root"
 
-    fake_result = make_cache_result(
-        str(archive_path),
-        content_length=archive_path.stat().st_size,
-        last_modified="2026-05-28T13:16:13Z",
-        dataset_name="reference-data",
-        source_url="https://data.everef.net/reference-data/reference-data-latest.tar.xz",
-    )
-    mock_pubtrack = _install_pipeline_infrastructure(monkeypatch, [fake_result])
-    monkeypatch.setattr(
-        reference_data,
-        "discover_objects",
-        lambda _config: [
-            RawObjectRequest(
-                source_url="https://data.everef.net/reference-data/reference-data-latest.tar.xz",
-                identity_key={"source_date": "latest"},
-            )
-        ],
-    )
+    year_files = {
+        2026: [
+            {
+                "name": "reference-data-2026-11-26.tar.xz",
+                "url": "https://data.everef.net/reference-data/history/2026/reference-data-2026-11-26.tar.xz",
+                "size": len(payload),
+                "etag": "etag-smoke",
+                "last_modified": "2026-11-26T12:00:00Z",
+            }
+        ]
+    }
+    archives = {"/reference-data/history/2026/reference-data-2026-11-26.tar.xz": payload}
 
-    config = make_everef_pipeline_config(EverefReferencesCliConfig, tmp_path)
+    with EverefReferenceFixtureServer(year_files=year_files, archives=archives) as server:
+        config = EverefReferencesCliConfig(
+            storage=StorageCliConfig(local=True, data_root=str(data_root)),
+            everef_base_url=server.base_url,
+            history=False,
+            http_max_retries=0,
+        )
+        assert reference_data.run_pipeline(config) == 0
 
-    assert reference_data.run_pipeline(config) == 0
-    mock_pubtrack.mark_published_many.assert_called_once()
-
-    expected_source_ref_id = compute_source_ref_id("everef", "reference_data", fake_result.version.source_url)
-    prov_rows = shared_con.execute(
-        f'SELECT source_ref_id, status FROM "memory"."raw"."{RawDuckLakeProvenanceTable.REFERENCE_OBJECTS.value}"'
-    ).fetchall()
-    assert prov_rows == [(expected_source_ref_id, "ingested")]
-
-    type_rows = shared_con.execute(
-        f'SELECT type_id, name_en FROM "memory"."raw"."{RawDuckLakeTable.REFERENCE_TYPES.value}" ORDER BY type_id'
-    ).fetchall()
-    assert type_rows == [(1, "foo")]
-
-    mg_rows = shared_con.execute(
-        f'SELECT market_group_id, name_en FROM "memory"."raw"."{RawDuckLakeTable.REFERENCE_MARKET_GROUPS.value}" ORDER BY market_group_id'
-    ).fetchall()
-    assert mg_rows == [(1857, "Minerals")]
+    assert (data_root / reference_original_key(expected_hash)).read_bytes() == payload
+    index = json.loads((data_root / REFERENCE_ARCHIVES_INDEX_KEY).read_text(encoding="utf-8"))
+    assert index["archives"]["2026-11-26"]["extract_hash"] == expected_hash
+    assert index["archives"]["2026-11-26"]["members"] == ["market_groups.json", "types.json"]
+    assert index["archives"]["2026-11-26"]["time_basis"] == "archive_date"

@@ -14,6 +14,7 @@ from eve_ingest.cli.config import (
     StorageCliConfig,
 )
 from eve_ingest.sources.everef.market_history_client import DEFAULT_EVEREF_BASE_URL
+from eve_ingest.sources.everef.reference_client import DEFAULT_REFERENCE_HISTORY_START_DATE
 from eve_ingest.util import DEFAULT_DATA_ROOT, parse_iso_date
 
 if TYPE_CHECKING:
@@ -131,10 +132,56 @@ def build_raw_files_config(args: argparse.Namespace) -> RawFilesCliConfig:
 
 
 def build_everef_references_config(args: argparse.Namespace) -> EverefReferencesCliConfig:
+    history = bool(getattr(args, "history", False))
+    raw_start_date = getattr(args, "start_date", None)
+    raw_end_date = getattr(args, "end_date", None)
+    end_date_text = raw_end_date.strip() or None if isinstance(raw_end_date, str) else raw_end_date
+
+    if history:
+        start_date = (
+            parse_iso_date(raw_start_date, field_name="start_date")
+            if raw_start_date is not None
+            else DEFAULT_REFERENCE_HISTORY_START_DATE
+        )
+        end_date = parse_iso_date(end_date_text, field_name="end_date") if end_date_text is not None else None
+        if end_date is not None and start_date > end_date:
+            raise ValueError("start_date must be on or before end_date")
+    else:
+        if raw_start_date is not None:
+            raise ValueError("--start-date requires --history")
+        if end_date_text is not None:
+            raise ValueError("--end-date requires --history")
+        start_date = None
+        end_date = None
+
+    raw_base_url = getattr(args, "everef_base_url", None)
+    base_url = (
+        str(raw_base_url or os.environ.get("EVE_MARKET_EVEREF_BASE_URL") or DEFAULT_EVEREF_BASE_URL).strip().rstrip("/")
+    )
+    if not base_url.startswith(("http://", "https://")):
+        raise ValueError("everef_base_url must start with http:// or https://")
+
+    download_workers = int(getattr(args, "download_workers", 1))
+    if download_workers < 1:
+        raise ValueError("download_workers must be at least 1")
+
+    http_timeout_seconds = float(getattr(args, "http_timeout_seconds", 60.0))
+    if http_timeout_seconds <= 0:
+        raise ValueError("http_timeout_seconds must be greater than 0")
+
+    http_max_retries = int(getattr(args, "http_max_retries", 3))
+    if http_max_retries < 0:
+        raise ValueError("http_max_retries must be non-negative")
+
     return EverefReferencesCliConfig(
-        data_root=args.data_root,
-        raw_files=build_raw_files_config(args),
-        ducklake=build_ducklake_config(args),
+        storage=build_storage_config(args),
+        everef_base_url=base_url,
+        history=history,
+        start_date=start_date,
+        end_date=end_date,
+        download_workers=download_workers,
+        http_timeout_seconds=http_timeout_seconds,
+        http_max_retries=http_max_retries,
     )
 
 
