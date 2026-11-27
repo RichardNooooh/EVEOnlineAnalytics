@@ -3,20 +3,38 @@
 ## Market History
 
 1. Compare Everef's [`totals.json`](https://data.everef.net/market-history/totals.json)
-   with the accepted row-count index. The daily refresh checks every listed date
-   from **2022-06-01** onward and selects dates with no accepted file or an
-   increased source count. Unlisted dates are not failures. The observed delay
-   before dates stop growing is not a cutoff.
+   with the accepted row-count index (`state/everef/market-history/accepted-counts.json`).
+   The unbounded daily refresh checks every listed date from **2022-06-01**
+   onward and selects dates with no accepted file or an increased source count;
+   bounded backfills check `[start_date, end_date]` inclusive. Unlisted dates
+   and unchanged counts skip with zero archive downloads. If upstream advertises
+   fewer rows than already accepted, log a warning and skip without downloading.
+   The observed delay before dates stop growing is not a cutoff.
 2. For each selected date, obtain the compressed original and parse it into typed
    Parquet. Every row must match the filename date. Within that file,
    `(region_id, type_id)` must be non-null and unique.
+   - If an unaccepted date already has a compressed original in storage
+     (`originals/everef/market-history/{YYYY-MM-DD}.csv.bz2`), validate that
+     existing/seeded original under the exact same rules (corrupt or invalid
+     archives fail validation; presence alone never marks a date accepted) and
+     compare its validated row count (`local_rows`) against `totals[date]`:
+     - `local_rows == totals[date]`: reuse the local original without an HTTP
+       download.
+     - `local_rows > totals[date]`: emit a clear warning that the validated
+       local archive exceeds `totals.json`, and still reuse it without shrinking.
+     - `local_rows < totals[date]`: redownload from Everef and validate,
+       refusing any replacement with fewer rows than `local_rows`.
 3. Keep one accepted original and one typed Parquet file for the date. A valid
-   update that adds rows is accepted even if it falls short of the advertised
-   count. Log the mismatch; the next refresh will compare the date again. Never
-   replace an accepted file with a smaller one.
+   update that strictly adds rows is accepted even if it falls short of the
+   advertised count; log the mismatch and record the actual validated row count
+   so the next refresh rechecks the date. Any attempt to replace an accepted or
+   already-published file with a smaller archive emits an error and fails the
+   date without overwriting existing originals, typed Parquet, or
+   `accepted-counts.json`.
 4. Advance the index only after the files are published, using the actual
-   accepted row count. If the job stops before updating the index, a retry may
-   repeat the work rather than skip an unpublished file.
+   validated row count. If a run stops after writing files but before updating
+   the index, retries inspect the existing published Parquet row count as a
+   floor and converge cleanly without skipping or shrinking.
 
 Everef adds previously missing `(date, region_id, type_id)` keys rather than
 changing or removing existing rows. The count comparison relies on that source
@@ -25,16 +43,29 @@ contract; it would not detect same-count edits. See the
 
 ## Reference Extracts
 
-- Download the full Everef `latest` archive daily, even when identical bytes
-  were downloaded before. Log the fetch time and hash in Airflow.
-- Backfill available unified reference extracts from **2023-04-29** onward.
-  A date missing from the upstream index is not a locally missing daily
-  observation. Do not fill gaps or ingest older CCP SDEs as part of this history.
-- Retain one compressed original per distinct content hash. Publish the
-  manufacturing and historical type/group publication data for that extract
-  together. Do not expose a partial extract as accepted.
-- Keep the source extract time with its snapshot. For an undated extract with
-  no build time, record the observation time as such, not as a source build or
+- Resolve the newest dated archive from Everef's `/reference-data/history/`
+  JSON index (empirically byte-identical in `etag`, `size`, and `last_modified`
+  to `reference-data-latest.tar.xz`). Skip re-downloading when that archive date
+  and `etag` are already retained in `state/everef/reference-data/archives.json`
+  and the content-addressed `.tar.xz` exists. Log fetch events and hashes in
+  Airflow logs rather than maintaining a durable fetch ledger.
+- Backfill available dated unified reference extracts from **2023-04-29**
+  onward, retaining pre-**2023-06-18** partial extracts rather than skipping
+  them so historical schema and recipe evolution can be inspected. A date
+  missing from the upstream index is not a locally missing daily observation;
+  leave upstream gaps unfilled and do not ingest older CCP SDEs as part of this
+  history.
+- Verify each archive in job-local scratch before writing. Retain one compressed
+  original per distinct SHA-256 content hash
+  (`originals/everef/reference-data/{sha256}.tar.xz`) and update
+  `state/everef/reference-data/archives.json` only after the original is durably
+  stored. Typed reference dimension and historical manufacturing/publication-status
+  Parquet projections follow exploration of the retained archives and remain
+  aligned to whole extract identities when published.
+- Keep `source_build_time` from `meta.json` when present
+  (`time_basis = "build_time"`). When `meta.json` or `build_time` is absent,
+  record the dated vendor archive label (`archive_date`,
+  `time_basis = "archive_date"`) rather than today's fetch date or an inferred
   in-game effective time. See the [data dictionary](data_dictionary.md#reference-data).
 
 ## Order Snapshots
@@ -47,7 +78,7 @@ is a separate observation, not a replacement.
 ## Curated Publication
 
 1. Finish daily ingestion before starting the build. If a selected market
-   update or the daily reference download fails after retries, leave `latest`
+   update or the daily reference sync fails after retries, leave `latest`
    unchanged. Successful input writes need not roll back.
 2. Read accepted typed inputs into job-local scratch. Build
    `curated_daily_prices` and `curated_trade_volume` across all accepted market

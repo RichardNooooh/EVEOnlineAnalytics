@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -15,6 +16,8 @@ if str(_ORCHESTRATION_ROOT) not in sys.path:
 
 def _load_dag_utils(monkeypatch: pytest.MonkeyPatch) -> Any:
     """Import eve_market_airflow.dag_utils with lightweight stubs when Airflow is absent."""
+    active_task_sink: list[list[Any]] = []
+
     if "airflow" not in sys.modules:
         airflow_mod = types.ModuleType("airflow")
         providers_mod = types.ModuleType("airflow.providers")
@@ -27,6 +30,11 @@ def _load_dag_utils(monkeypatch: pytest.MonkeyPatch) -> Any:
             def __init__(self, **kwargs: Any) -> None:
                 for k, v in kwargs.items():
                     setattr(self, k, v)
+                if active_task_sink:
+                    active_task_sink[-1].append(self)
+
+            def __rshift__(self, other: Any) -> Any:
+                return other
 
         class _StubParam:
             def __init__(self, default: Any, **kwargs: Any) -> None:
@@ -36,7 +44,17 @@ def _load_dag_utils(monkeypatch: pytest.MonkeyPatch) -> Any:
         def _stub_dag(**dag_kwargs: Any):
             def _decorator(fn: Any) -> Any:
                 def _factory() -> dict[str, Any]:
-                    return {"dag_kwargs": dag_kwargs, "task": fn()}
+                    captured: list[Any] = []
+                    active_task_sink.append(captured)
+                    try:
+                        result = fn()
+                    finally:
+                        active_task_sink.pop()
+                    return {
+                        "dag_kwargs": dag_kwargs,
+                        "task": captured[0] if len(captured) == 1 else result,
+                        "tasks": captured,
+                    }
 
                 return _factory
 
@@ -72,6 +90,19 @@ def _load_dag_utils(monkeypatch: pytest.MonkeyPatch) -> Any:
     return importlib.import_module("eve_market_airflow.dag_utils")
 
 
+def _load_dag_module(monkeypatch: pytest.MonkeyPatch, filename: str) -> Any:
+    _load_dag_utils(monkeypatch)
+    dag_path = _ORCHESTRATION_ROOT / "dags" / filename
+    module_name = f"_test_dag_{dag_path.stem}"
+    sys.modules.pop(module_name, None)
+    spec = importlib.util.spec_from_file_location(module_name, dag_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_storage_mode_defaults_to_s3_and_rejects_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
     dag_utils = _load_dag_utils(monkeypatch)
     monkeypatch.delenv("EVE_MARKET_STORAGE_MODE", raising=False)
@@ -80,6 +111,36 @@ def test_storage_mode_defaults_to_s3_and_rejects_invalid(monkeypatch: pytest.Mon
     monkeypatch.setenv("EVE_MARKET_STORAGE_MODE", "invalid")
     with pytest.raises(ValueError, match="EVE_MARKET_STORAGE_MODE"):
         dag_utils.storage_mode()
+
+
+def test_canonical_writer_pool_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    dag_utils = _load_dag_utils(monkeypatch)
+    monkeypatch.delenv("EVE_MARKET_WRITER_POOL", raising=False)
+    assert dag_utils.canonical_writer_pool() == "canonical_market_writer"
+
+    monkeypatch.setenv("EVE_MARKET_WRITER_POOL", "   ")
+    assert dag_utils.canonical_writer_pool() == "canonical_market_writer"
+
+    monkeypatch.setenv("EVE_MARKET_WRITER_POOL", "custom_writer_pool")
+    assert dag_utils.canonical_writer_pool() == "custom_writer_pool"
+
+
+def test_build_parquet_ingestion_task_attaches_pool_only_when_provided(monkeypatch: pytest.MonkeyPatch) -> None:
+    dag_utils = _load_dag_utils(monkeypatch)
+    monkeypatch.setenv("EVE_MARKET_STORAGE_MODE", "local")
+
+    without_pool = dag_utils.build_parquet_ingestion_task(task_id="no_pool", command=["everef", "references"])
+    assert not hasattr(without_pool, "pool")
+    assert not hasattr(without_pool, "pool_slots")
+
+    with_pool = dag_utils.build_parquet_ingestion_task(
+        task_id="with_pool",
+        command=["everef", "references"],
+        pool="canonical_market_writer",
+        pool_slots=2,
+    )
+    assert with_pool.pool == "canonical_market_writer"
+    assert with_pool.pool_slots == 2
 
 
 def test_local_mode_passes_local_flag_mounts_root_and_omits_aws_creds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,3 +196,134 @@ def test_s3_mode_omits_local_flag_and_mounts_and_forwards_s3_settings(monkeypatc
     assert env["AWS_ACCESS_KEY_ID"] == "local-key"
     assert env["AWS_SECRET_ACCESS_KEY"] == "local-secret"
     assert env["EVE_MARKET_S3_BUCKET"] == "eve-market-test"
+
+
+def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EVE_MARKET_STORAGE_MODE", "local")
+    monkeypatch.delenv("EVE_MARKET_WRITER_POOL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_EVEREF_BASE_URL", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "should-not-leak")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "should-not-leak")
+
+    module = _load_dag_module(monkeypatch, "backfill_dags.py")
+
+    market_history = module.backfill_market_history
+    assert market_history["dag_kwargs"]["dag_id"] == "backfill_market_history"
+    assert market_history["dag_kwargs"]["params"]["start_date"].default == "2026-01-01"
+    assert market_history["dag_kwargs"]["params"]["end_date"].default == "2026-01-01"
+    mh_task = market_history["task"]
+    assert mh_task.pool == "canonical_market_writer"
+    assert mh_task.pool_slots == 1
+    assert mh_task.command == [
+        "everef",
+        "market-history",
+        "--start-date",
+        "{{ params.start_date }}",
+        "--end-date",
+        "{{ params.end_date }}",
+        "--local",
+        "--data-root",
+        "/opt/eve-market/data",
+    ]
+    assert "AWS_ACCESS_KEY_ID" not in mh_task.environment
+    assert "AWS_SECRET_ACCESS_KEY" not in mh_task.environment
+
+    sync_references = module.sync_references
+    assert sync_references["dag_kwargs"]["dag_id"] == "sync_references"
+    assert sync_references["dag_kwargs"]["params"] is None
+    sync_ref_task = sync_references["task"]
+    assert sync_ref_task.pool == "canonical_market_writer"
+    assert sync_ref_task.pool_slots == 1
+    assert sync_ref_task.command == [
+        "everef",
+        "references",
+        "--local",
+        "--data-root",
+        "/opt/eve-market/data",
+    ]
+    assert "AWS_ACCESS_KEY_ID" not in sync_ref_task.environment
+    assert "AWS_SECRET_ACCESS_KEY" not in sync_ref_task.environment
+
+    backfill_references = module.backfill_references
+    assert backfill_references["dag_kwargs"]["dag_id"] == "backfill_references"
+    assert backfill_references["dag_kwargs"]["params"]["start_date"].default == "2023-04-29"
+    assert backfill_references["dag_kwargs"]["params"]["end_date"].default == ""
+    bf_ref_task = backfill_references["task"]
+    assert bf_ref_task.pool == "canonical_market_writer"
+    assert bf_ref_task.pool_slots == 1
+    assert bf_ref_task.command == [
+        "everef",
+        "references",
+        "--history",
+        "--start-date",
+        "{{ params.start_date }}",
+        "--end-date",
+        "{{ params.end_date }}",
+        "--local",
+        "--data-root",
+        "/opt/eve-market/data",
+    ]
+    assert "AWS_ACCESS_KEY_ID" not in bf_ref_task.environment
+    assert "AWS_SECRET_ACCESS_KEY" not in bf_ref_task.environment
+
+    for order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
+        order_dag = getattr(module, order_dag_id)
+        order_task = order_dag["task"]
+        assert getattr(order_task, "pool", None) is None
+        assert getattr(order_task, "pool_slots", None) is None
+        assert "--ducklake-catalog" in order_task.command
+        assert "--local" not in order_task.command
+
+
+def test_backfill_dags_respect_custom_writer_pool_in_s3_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EVE_MARKET_STORAGE_MODE", "s3")
+    monkeypatch.setenv("EVE_MARKET_WRITER_POOL", "custom_market_pool")
+    monkeypatch.setenv("EVE_MARKET_S3_BUCKET", "eve-market-prod")
+    monkeypatch.delenv("EVE_MARKET_S3_PREFIX", raising=False)
+    monkeypatch.delenv("EVE_MARKET_S3_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_S3_REGION", raising=False)
+    monkeypatch.delenv("EVE_MARKET_EVEREF_BASE_URL", raising=False)
+
+    module = _load_dag_module(monkeypatch, "backfill_dags.py")
+
+    for dag_id in ("backfill_market_history", "sync_references", "backfill_references"):
+        task = getattr(module, dag_id)["task"]
+        assert task.pool == "custom_market_pool"
+        assert task.pool_slots == 1
+        assert "--local" not in task.command
+        assert "--s3-bucket" in task.command
+        assert "eve-market-prod" in task.command
+
+    for order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
+        order_task = getattr(module, order_dag_id)["task"]
+        assert getattr(order_task, "pool", None) is None
+
+
+def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EVE_MARKET_STORAGE_MODE", "local")
+    monkeypatch.delenv("EVE_MARKET_WRITER_POOL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_EVEREF_BASE_URL", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "should-not-leak")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "should-not-leak")
+
+    module = _load_dag_module(monkeypatch, "bootstrap_backfill_dag.py")
+    tasks_by_id = {task.task_id: task for task in module.bootstrap_backfill_all["tasks"]}
+
+    mh_task = tasks_by_id["sync_raw_market_history"]
+    assert mh_task.pool == "canonical_market_writer"
+    assert mh_task.pool_slots == 1
+    assert "--local" in mh_task.command
+    assert "AWS_ACCESS_KEY_ID" not in mh_task.environment
+
+    ref_task = tasks_by_id["sync_raw_references"]
+    assert ref_task.pool == "canonical_market_writer"
+    assert ref_task.pool_slots == 1
+    assert ref_task.command == ["everef", "references", "--local", "--data-root", "/opt/eve-market/data"]
+    assert "AWS_ACCESS_KEY_ID" not in ref_task.environment
+
+    for legacy_task_id in ("bootstrap_raw_ducklake", "sync_raw_market_orders", "sync_raw_fuzzwork_orders"):
+        legacy_task = tasks_by_id[legacy_task_id]
+        assert getattr(legacy_task, "pool", None) is None
+        assert getattr(legacy_task, "pool_slots", None) is None

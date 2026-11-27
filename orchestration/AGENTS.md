@@ -22,16 +22,23 @@ task dependencies.
 ## Runtime Rules
 
 - Do not mount shared RWX storage for writable DuckDB work databases.
-- Route canonical S3 writes through one Airflow deployment. Serialize market and
-  reference input changes with the mart build, including manual backfills.
+- Route canonical S3 writes through one Airflow deployment using the 2-slot
+  `canonical_market_writer` pool (`EVE_MARKET_WRITER_POOL`, `slots=2`).
+  Market-history and reference ingestion write disjoint prefixes and each
+  acquire `pool_slots=1` (so they can run in parallel), while mart builds
+  acquire `pool_slots=2` so ingestion and manual backfills never overlap with a
+  mart build.
 - Failed selected input refreshes, builds, tests, or uploads leave `latest` unchanged.
 - Respect ESI rate limits and `Expires` headers in scheduled ingestion.
 
 ## Run Scope
 
 - Daily: refresh market history and references, then build and test both marts.
-- Manual: backfill market history and references. Keep Everef and Fuzzwork order
-  ingestion separately runnable and unscheduled.
+- Manual: backfill market history (`backfill_market_history`), sync the newest
+  dated reference archive (`sync_references`), and backfill reference history
+  (`backfill_references`) inside `canonical_market_writer`. Keep Everef and
+  Fuzzwork order ingestion (`backfill_market_orders`, `backfill_fuzzwork_orders`)
+  separately runnable, unscheduled, and outside `canonical_market_writer`.
 
 ## Deployment Notes
 

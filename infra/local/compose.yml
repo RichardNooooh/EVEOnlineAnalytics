@@ -16,6 +16,7 @@ x-airflow-common: &airflow-common
     EVE_MARKET_INGESTION_FORCE_PULL: ${EVE_MARKET_INGESTION_FORCE_PULL:-false}
     EVE_MARKET_INGESTION_IMAGE: ${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}
     EVE_MARKET_STORAGE_MODE: ${EVE_MARKET_STORAGE_MODE:-local}
+    EVE_MARKET_WRITER_POOL: ${EVE_MARKET_WRITER_POOL:-canonical_market_writer}
     EVE_MARKET_LOCAL_DATA_HOST_PATH: ${EVE_MARKET_LOCAL_DATA_HOST_PATH:?Set EVE_MARKET_LOCAL_DATA_HOST_PATH in infra/local/.env}
     EVE_MARKET_EVEREF_BASE_URL: ${EVE_MARKET_EVEREF_BASE_URL:-}
     EVE_MARKET_S3_BUCKET: ${EVE_MARKET_S3_BUCKET:-}
@@ -133,7 +134,7 @@ services:
         chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs
         chown -R "${INGESTION_APP_UID:-10001}:${INGESTION_APP_GID:-10001}" /opt/eve-market/data
         chmod -R a+rwX /opt/eve-market/data
-        exec /entrypoint bash -c 'set -e; airflow db migrate; airflow users create --username "${AIRFLOW_ADMIN_USERNAME:-admin}" --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" --firstname Local --lastname Admin --role Admin --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" || true'
+        exec /entrypoint bash -c 'set -e; airflow db migrate; airflow pools set "${EVE_MARKET_WRITER_POOL:-canonical_market_writer}" 2 "Allows parallel market/reference ingestion while serializing against mart builds (pool_slots=2)"; airflow users create --username "${AIRFLOW_ADMIN_USERNAME:-admin}" --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" --firstname Local --lastname Admin --role Admin --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" || true'
 
   airflow-api-server:
     <<: *airflow-common

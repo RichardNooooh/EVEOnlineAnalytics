@@ -22,9 +22,14 @@ follow Airflow's logging retention.
 - Use one Airflow deployment to schedule daily refreshes and trigger manual
   writes to the canonical S3 prefix. Do not run a second deployment or a
   standalone container writer against that prefix.
-- Serialize market and reference writes with the daily mart build. The daily
-  job builds only the two market marts and their required dependencies and tests.
-- Keep manual order-book jobs separate from scheduled refreshes.
+- Provision a 2-slot writer pool (`EVE_MARKET_WRITER_POOL`, defaulting to
+  `canonical_market_writer`, `slots=2`). Market-history and reference ingestion
+  write disjoint prefixes and each acquire `pool_slots=1` (allowing them to run
+  in parallel), while the mart build acquires `pool_slots=2` so ingestion and
+  mart builds remain mutually exclusive. The daily job builds only the two
+  market marts and their required dependencies and tests.
+- Keep manual order-book jobs separate from scheduled refreshes and outside
+  `canonical_market_writer`.
 - Run each job on a container image built from the workload repo. Compose can
   use local development images; deployed runs should use immutable image
   references. Pass runtime settings and credentials independently of the image.

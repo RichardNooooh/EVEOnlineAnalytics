@@ -15,7 +15,7 @@ become visible together after their tests pass.
 ## Review the Pipeline
 
 The [Compose runbook](infra/local/README.md) defines the cutover check: start
-with an empty local data directory, ingest one month of market history, build and
+with an empty local data directory, ingest one week of market history, build and
 test both marts, then query the published Parquet in standalone DuckDB. It also
 describes the full historical backfill separately.
 

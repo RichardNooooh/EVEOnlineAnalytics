@@ -35,11 +35,17 @@ dates. It does not need to parse source archives or ingest order books.
 
 ## Single-Writer Rule
 
-Airflow queues market/reference backfills, daily ingestion, and mart builds so
-an input writer cannot replace files during a build. This applies across DAGs,
-not just to overlapping runs of a single DAG. Run manual canonical writes
-through the same Airflow deployment. An order-book job writes separate datasets
-that are not inputs to these marts.
+Airflow coordinates market/reference backfills, daily ingestion, and mart builds
+through a 2-slot pool (`canonical_market_writer`, `slots=2`) so an input writer
+cannot replace files during a build. Because market-history and reference
+ingestion write to disjoint prefixes (`everef/market-history/` and
+`everef/reference-data/`) with no shared catalog or state, each acquires
+`pool_slots=1` and they can run in parallel (`1 + 1 <= 2`). A mart build
+acquires `pool_slots=2`, making ingestion and mart builds mutually exclusive
+across DAGs, not just across overlapping runs of one DAG. Run manual canonical
+writes through the same Airflow deployment. Order-book jobs write separate
+datasets that are not inputs to these marts and stay outside
+`canonical_market_writer`.
 
 ## Publication Semantics
 

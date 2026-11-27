@@ -1,6 +1,10 @@
 from typing import TypedDict
 
-from eve_market_airflow.dag_utils import build_backfill_dag, build_parquet_backfill_dag
+from eve_market_airflow.dag_utils import (
+    build_backfill_dag,
+    build_parquet_backfill_dag,
+    build_parquet_reference_backfill_dag,
+)
 
 
 class BackfillDagConfig(TypedDict):
@@ -34,11 +38,11 @@ _DAG_CONFIGS: list[BackfillDagConfig] = [
         "parquet": False,
     },
     {
-        "dag_id": "backfill_references",
+        "dag_id": "sync_references",
         "command_name": "references",
-        "tags": ["ingestion", "everef", "references", "backfill"],
+        "tags": ["ingestion", "everef", "references", "sync"],
         "has_date_range": False,
-        "parquet": False,
+        "parquet": True,
     },
 ]
 
@@ -51,3 +55,8 @@ for config in _DAG_CONFIGS:
         tags=config["tags"],
         has_date_range=config["has_date_range"],
     )
+
+backfill_references = build_parquet_reference_backfill_dag(
+    dag_id="backfill_references",
+    tags=["ingestion", "everef", "references", "backfill"],
+)

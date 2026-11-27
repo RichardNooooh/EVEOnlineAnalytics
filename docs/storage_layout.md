@@ -8,11 +8,12 @@ S3 failure.
 
 | Area | Retained files | Identity and replacement |
 |---|---|---|
-| Compressed originals | Everef market archives (`originals/everef/market-history/{YYYY-MM-DD}.csv.bz2`) and reference extracts; order snapshots when ingested manually | One current market original per market date; one original per distinct reference hash; one order original per snapshot within its source |
+| Compressed originals | Everef market archives (`originals/everef/market-history/{YYYY-MM-DD}.csv.bz2`), content-addressed reference extracts (`originals/everef/reference-data/{sha256}.tar.xz`), and order snapshots when ingested manually | One current market original per market date; one original per distinct reference SHA-256 hash; one order original per snapshot within its source |
 | Typed market inputs | One Parquet file per market date (`typed/everef/market-history/{YYYY-MM-DD}.parquet`), across all regions | Replace the whole validated date, not individual rows |
-| Typed reference inputs | Latest reference dimensions and historical manufacturing and publication-status Parquet | Keep historical partitions by extract identity; select a whole extract when joining historical data |
+| Typed reference inputs | Latest reference dimensions and historical manufacturing and publication-status Parquet (projections follow historical archive exploration) | Keep historical partitions by extract identity; select a whole extract when joining historical data |
 | Typed order inputs | Parquet for each manually ingested snapshot | Separate Everef and Fuzzwork datasets; replay does not append duplicates |
 | Market refresh state | JSON map from market date to accepted row count (`state/everef/market-history/accepted-counts.json`) | Replace after successful file publication; not an acquisition ledger |
+| Reference archive index | JSON map from archive date to content hash, ETag, size, source build time / time basis, and members (`state/everef/reference-data/archives.json`) | Update only after the verified `.tar.xz` original is durably stored; enables ETag skip checks and resumable backfills without a daily fetch ledger |
 | Curated outputs | Compact Parquet for the two marts | Publish both through a single `latest` manifest |
 
 Paths or extract metadata can carry the reference content hash. Do not repeat

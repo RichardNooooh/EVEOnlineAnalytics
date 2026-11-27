@@ -13,6 +13,7 @@ from eve_market_airflow.container_logs import ContainerLogLevelRouter
 DATA_ROOT = "/opt/eve-market/data"
 DLT_SCRATCH_ROOT = "/scratch"
 DEFAULT_LOCAL_DATA_HOST_PATH = "/tmp/eve-market-local-data"
+DEFAULT_CANONICAL_WRITER_POOL = "canonical_market_writer"
 POSTGRES_HOST = os.environ.get("EVE_MARKET_LOCAL_POSTGRES_HOST", "postgres")
 INGESTION_IMAGE = os.environ.get("EVE_MARKET_INGESTION_IMAGE", "eve-market-ingestion:local")
 VALID_STORAGE_MODES = frozenset({"s3", "local"})
@@ -104,6 +105,11 @@ def docker_network() -> str:
     return os.environ.get("EVE_MARKET_DOCKER_NETWORK", "eve-market-airflow-local")
 
 
+def canonical_writer_pool() -> str:
+    pool = os.environ.get("EVE_MARKET_WRITER_POOL", DEFAULT_CANONICAL_WRITER_POOL).strip()
+    return pool or DEFAULT_CANONICAL_WRITER_POOL
+
+
 def storage_mode() -> str:
     mode = os.environ.get("EVE_MARKET_STORAGE_MODE", "s3").strip().lower()
     if mode not in VALID_STORAGE_MODES:
@@ -162,22 +168,32 @@ def parquet_ingestion_mounts() -> list[Mount]:
     return []
 
 
-def build_parquet_ingestion_task(*, task_id: str, command: list[str]) -> DockerOperator:
-    return SeverityAwareDockerOperator(
-        task_id=task_id,
-        image=INGESTION_IMAGE,
-        command=command,
-        docker_url="unix://var/run/docker.sock",
-        network_mode=docker_network(),
-        environment=parquet_ingestion_environment(),
-        mount_tmp_dir=False,
-        mounts=parquet_ingestion_mounts(),
-        force_pull=should_force_pull(),
-        auto_remove="success",
-        retries=0,
-        retry_delay=timedelta(minutes=5),
-        execution_timeout=timedelta(hours=2),
-    )
+def build_parquet_ingestion_task(
+    *,
+    task_id: str,
+    command: list[str],
+    pool: str | None = None,
+    pool_slots: int = 1,
+) -> DockerOperator:
+    operator_kwargs: dict[str, Any] = {
+        "task_id": task_id,
+        "image": INGESTION_IMAGE,
+        "command": command,
+        "docker_url": "unix://var/run/docker.sock",
+        "network_mode": docker_network(),
+        "environment": parquet_ingestion_environment(),
+        "mount_tmp_dir": False,
+        "mounts": parquet_ingestion_mounts(),
+        "force_pull": should_force_pull(),
+        "auto_remove": "success",
+        "retries": 0,
+        "retry_delay": timedelta(minutes=5),
+        "execution_timeout": timedelta(hours=2),
+    }
+    if pool is not None:
+        operator_kwargs["pool"] = pool
+        operator_kwargs["pool_slots"] = pool_slots
+    return SeverityAwareDockerOperator(**operator_kwargs)
 
 
 def build_parquet_backfill_dag(
@@ -186,6 +202,7 @@ def build_parquet_backfill_dag(
     command_name: str,
     tags: list[str],
     has_date_range: bool = True,
+    use_writer_pool: bool = True,
 ):
     command = ["everef", command_name]
     if has_date_range:
@@ -209,6 +226,7 @@ def build_parquet_backfill_dag(
         if has_date_range
         else None
     )
+    pool = canonical_writer_pool() if use_writer_pool else None
 
     @dag(
         dag_id=dag_id,
@@ -220,9 +238,58 @@ def build_parquet_backfill_dag(
         params=params,
     )
     def _backfill():
-        build_parquet_ingestion_task(task_id=task_id, command=command)
+        build_parquet_ingestion_task(
+            task_id=task_id,
+            command=command,
+            pool=pool,
+            pool_slots=1,
+        )
 
     return _backfill()
+
+
+def build_parquet_reference_backfill_dag(
+    *,
+    dag_id: str,
+    tags: list[str],
+    default_start_date: str = "2023-04-29",
+    default_end_date: str = "",
+    use_writer_pool: bool = True,
+):
+    command = [
+        "everef",
+        "references",
+        "--history",
+        "--start-date",
+        "{{ params.start_date }}",
+        "--end-date",
+        "{{ params.end_date }}",
+        *parquet_ingestion_command_args(),
+    ]
+    params = {
+        "start_date": Param(default_start_date, type="string"),
+        "end_date": Param(default_end_date, type="string"),
+    }
+    pool = canonical_writer_pool() if use_writer_pool else None
+
+    @dag(
+        dag_id=dag_id,
+        schedule=None,
+        start_date=datetime(2026, 1, 1),
+        catchup=False,
+        max_active_runs=1,
+        tags=tags,
+        params=params,
+    )
+    def _backfill_references():
+        build_parquet_ingestion_task(
+            task_id="sync_raw_references",
+            command=command,
+            pool=pool,
+            pool_slots=1,
+        )
+
+    return _backfill_references()
 
 
 def shared_ingestion_command_args() -> list[str]:
@@ -371,6 +438,8 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 "{{ params.end_date }}",
                 *parquet_ingestion_command_args(),
             ],
+            pool=canonical_writer_pool(),
+            pool_slots=1,
         )
         fuzzwork_orders = build_ingestion_task(
             task_id="sync_raw_fuzzwork_orders",
@@ -384,9 +453,11 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 *shared_ingestion_command_args(),
             ],
         )
-        references = build_ingestion_task(
+        references = build_parquet_ingestion_task(
             task_id="sync_raw_references",
-            command=["everef", "references", *shared_ingestion_command_args()],
+            command=["everef", "references", *parquet_ingestion_command_args()],
+            pool=canonical_writer_pool(),
+            pool_slots=1,
         )
 
         bootstrap_raw >> [market_orders, market_history, fuzzwork_orders, references]
