@@ -15,6 +15,20 @@ DLT_SCRATCH_ROOT = "/scratch"
 DEFAULT_LOCAL_DATA_HOST_PATH = "/tmp/eve-market-local-data"
 POSTGRES_HOST = os.environ.get("EVE_MARKET_LOCAL_POSTGRES_HOST", "postgres")
 INGESTION_IMAGE = os.environ.get("EVE_MARKET_INGESTION_IMAGE", "eve-market-ingestion:local")
+VALID_STORAGE_MODES = frozenset({"s3", "local"})
+_S3_FORWARDED_ENV_VARS = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT_URL_S3",
+    "EVE_MARKET_S3_BUCKET",
+    "EVE_MARKET_S3_PREFIX",
+    "EVE_MARKET_S3_ENDPOINT_URL",
+    "EVE_MARKET_S3_REGION",
+)
 
 
 class SeverityAwareDockerOperator(DockerOperator):
@@ -84,6 +98,131 @@ def ducklake_pg_pool_wait_timeout_millis() -> str:
 
 def ducklake_pg_pool_acquire_mode() -> str:
     return os.environ.get("EVE_DUCKLAKE_PG_POOL_ACQUIRE_MODE", "wait")
+
+
+def docker_network() -> str:
+    return os.environ.get("EVE_MARKET_DOCKER_NETWORK", "eve-market-airflow-local")
+
+
+def storage_mode() -> str:
+    mode = os.environ.get("EVE_MARKET_STORAGE_MODE", "s3").strip().lower()
+    if mode not in VALID_STORAGE_MODES:
+        raise ValueError(f"EVE_MARKET_STORAGE_MODE must be one of {sorted(VALID_STORAGE_MODES)}, got {mode!r}")
+    return mode
+
+
+def parquet_ingestion_command_args() -> list[str]:
+    mode = storage_mode()
+    if mode == "local":
+        args = ["--local", "--data-root", DATA_ROOT]
+    else:
+        args = []
+        s3_bucket = os.environ.get("EVE_MARKET_S3_BUCKET", "").strip()
+        if s3_bucket:
+            args.extend(["--s3-bucket", s3_bucket])
+        s3_prefix = os.environ.get("EVE_MARKET_S3_PREFIX", "").strip()
+        if s3_prefix:
+            args.extend(["--s3-prefix", s3_prefix])
+        s3_endpoint_url = os.environ.get("EVE_MARKET_S3_ENDPOINT_URL", "").strip()
+        if s3_endpoint_url:
+            args.extend(["--s3-endpoint-url", s3_endpoint_url])
+        s3_region = os.environ.get("EVE_MARKET_S3_REGION", "").strip()
+        if s3_region:
+            args.extend(["--s3-region", s3_region])
+
+    everef_base_url = os.environ.get("EVE_MARKET_EVEREF_BASE_URL", "").strip()
+    if everef_base_url:
+        args.extend(["--everef-base-url", everef_base_url])
+    return args
+
+
+def parquet_ingestion_environment() -> dict[str, str]:
+    env = {
+        "HOME": f"{DLT_SCRATCH_ROOT}/home",
+        "TMPDIR": f"{DLT_SCRATCH_ROOT}/tmp",
+        "INGEST_LOG_LEVEL": os.environ.get("INGEST_LOG_LEVEL", "DEBUG"),
+    }
+    if storage_mode() == "s3":
+        for name in _S3_FORWARDED_ENV_VARS:
+            value = os.environ.get(name, "").strip()
+            if value:
+                env[name] = value
+    return env
+
+
+def parquet_ingestion_mounts() -> list[Mount]:
+    if storage_mode() == "local":
+        return [
+            Mount(
+                source=local_data_host_path(),
+                target=DATA_ROOT,
+                type="bind",
+            )
+        ]
+    return []
+
+
+def build_parquet_ingestion_task(*, task_id: str, command: list[str]) -> DockerOperator:
+    return SeverityAwareDockerOperator(
+        task_id=task_id,
+        image=INGESTION_IMAGE,
+        command=command,
+        docker_url="unix://var/run/docker.sock",
+        network_mode=docker_network(),
+        environment=parquet_ingestion_environment(),
+        mount_tmp_dir=False,
+        mounts=parquet_ingestion_mounts(),
+        force_pull=should_force_pull(),
+        auto_remove="success",
+        retries=0,
+        retry_delay=timedelta(minutes=5),
+        execution_timeout=timedelta(hours=2),
+    )
+
+
+def build_parquet_backfill_dag(
+    *,
+    dag_id: str,
+    command_name: str,
+    tags: list[str],
+    has_date_range: bool = True,
+):
+    command = ["everef", command_name]
+    if has_date_range:
+        command.extend(
+            [
+                "--start-date",
+                "{{ params.start_date }}",
+                "--end-date",
+                "{{ params.end_date }}",
+            ]
+        )
+    command.extend(parquet_ingestion_command_args())
+
+    task_id = f"sync_raw_{command_name.replace('-', '_')}"
+
+    params = (
+        {
+            "start_date": Param("2026-01-01", type="string"),
+            "end_date": Param("2026-01-01", type="string"),
+        }
+        if has_date_range
+        else None
+    )
+
+    @dag(
+        dag_id=dag_id,
+        schedule=None,
+        start_date=datetime(2026, 1, 1),
+        catchup=False,
+        max_active_runs=1,
+        tags=tags,
+        params=params,
+    )
+    def _backfill():
+        build_parquet_ingestion_task(task_id=task_id, command=command)
+
+    return _backfill()
 
 
 def shared_ingestion_command_args() -> list[str]:
@@ -221,7 +360,7 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 *shared_ingestion_command_args(),
             ],
         )
-        market_history = build_ingestion_task(
+        market_history = build_parquet_ingestion_task(
             task_id="sync_raw_market_history",
             command=[
                 "everef",
@@ -230,7 +369,7 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 "{{ params.start_date }}",
                 "--end-date",
                 "{{ params.end_date }}",
-                *shared_ingestion_command_args(),
+                *parquet_ingestion_command_args(),
             ],
         )
         fuzzwork_orders = build_ingestion_task(

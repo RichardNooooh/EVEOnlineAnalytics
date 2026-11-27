@@ -139,6 +139,24 @@ sudo docker rmi "${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}" 2>/d
 sudo docker build --pull --no-cache -f ingestion/Dockerfile -t "${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}" ingestion
 '''
 
+[tasks."ingestion:test-integration"]
+description = "Run ingestion pytest integration suite with Docker group access"
+raw = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root=$(git rev-parse --show-toplevel) || {
+  printf '%s\n' "Unable to locate the repository root." >&2
+  exit 1
+}
+uv --directory "$repo_root/ingestion" sync --group dev --frozen >/dev/null
+cd "$repo_root/ingestion"
+if [ "$#" -eq 0 ]; then
+  set -- tests/integration
+fi
+exec sudo runuser -u "$(id -un)" -g docker -- "$repo_root/ingestion/.venv/bin/python" -m pytest --run-integration "$@"
+'''
+
 [tasks."airflow:up"]
 description = "Start the local Airflow and Postgres stack"
 env = { _.file = ["infra/local/.env", "infra/local/versions.txt"] }
