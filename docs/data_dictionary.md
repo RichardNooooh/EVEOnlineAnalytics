@@ -83,6 +83,20 @@ available, or the dated source archive label when that is all that is known.
 Keep fetch events in Airflow logs. Source dates refer to extracts, not verified
 in-game effective dates; missing extracts are not fabricated observations.
 
+#### Early 2023 archive member coverage
+
+Upstream Everef unified archives added member files incrementally during 2023.
+Raw acquisition retains all available archives from **2023-04-29** onward
+without skipping partial early builds:
+
+| Archive dates (2023) | Observed core members present | Notable absent members |
+|---|---|---|
+| `2023-04-29` | `types.json` | No `meta.json`, `groups.json`, `categories.json`, `market_groups.json`, `blueprints.json`, or `regions.json` |
+| `2023-04-30` – `2023-05-26` | `types.json`, `meta.json` (plus `dogma_attributes.json` on `05-26`) | No `groups.json`, `categories.json`, `market_groups.json`, `blueprints.json`, or `regions.json` |
+| `2023-05-29` – `2023-06-17` | `types.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta.json` | No `blueprints.json` or `regions.json` |
+| `2023-06-18` – early Oct 2023 | Adds `blueprints.json` alongside `types.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta.json` | No `regions.json` |
+| Late Oct 2023 onward | All five ordinary dimensions (`types`, `groups`, `categories`, `market_groups`, `regions`) plus `blueprints.json` and `meta.json` | Complete core member set |
+
 | Typed history | Grain within one extract | Contents |
 |---|---|---|
 | Manufacturing activities | Blueprint type and activity | Manufacturing activity identity; an activity can lack a materials or products list |

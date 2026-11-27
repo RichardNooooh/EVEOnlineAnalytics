@@ -50,11 +50,14 @@ contract; it would not detect same-count edits. See the
   and the content-addressed `.tar.xz` exists. Log fetch events and hashes in
   Airflow logs rather than maintaining a durable fetch ledger.
 - Backfill available dated unified reference extracts from **2023-04-29**
-  onward, retaining pre-**2023-06-18** partial extracts rather than skipping
-  them so historical schema and recipe evolution can be inspected. A date
-  missing from the upstream index is not a locally missing daily observation;
-  leave upstream gaps unfilled and do not ingest older CCP SDEs as part of this
-  history.
+  onward, retaining pre-**2023-06-18** partial extracts (which lack
+  `blueprints.json`, and before `2023-05-29` also lack `groups.json`, with
+  `2023-04-29` also lacking `meta.json`; `regions.json` is absent until late
+  October 2023 — see [early 2023 archive member coverage](data_dictionary.md#early-2023-archive-member-coverage))
+  rather than skipping them so historical schema and recipe evolution can be
+  inspected. A date missing from the upstream index is not a locally missing
+  daily observation; leave upstream gaps unfilled and do not ingest older CCP
+  SDEs as part of this history.
 - Verify each archive in job-local scratch before writing. Retain one compressed
   original per distinct SHA-256 content hash
   (`originals/everef/reference-data/{sha256}.tar.xz`) and update
