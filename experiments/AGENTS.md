@@ -52,9 +52,9 @@ research artifacts.
 - Prefer conventional statistical displays for the analytical question: histograms
   for distributions, scatterplot matrices for joint exploration, and correlation
   heatmaps for pairwise relationships. Deviate for a demonstrated analytical or
-  usability need. Use Plotly for curated charts and native Marimo tables, controls,
-  layouts, and reactive dependencies; use `mo.ui.data_explorer` for open-ended
-  exploration when useful. Do not add Altair.
+  usability need. Use Plotly or Altair for curated charts and native Marimo tables,
+  controls, layouts, and reactive dependencies; use `mo.ui.data_explorer` for
+  open-ended exploration when useful.
 - Prefer one purposeful output per cell and avoid redundant explorers or tables;
   use exact-record tables for a concrete analytical question. Deliberately compose
   related outputs when meaningful. Keep calculations upstream so browsing does not

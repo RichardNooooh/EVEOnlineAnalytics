@@ -3,9 +3,8 @@
 Reference file for agents working in this repo. Read this first, then read the
 nearest scoped `AGENTS.md` for the area you are touching.
 
-For any notebook work, including planning, inspection, documentation research,
-authoring, or execution, read `experiments/AGENTS.md` first, including before
-using Jupyter MCP tools.
+For any notebook work (planning, inspection, authoring, or execution), read
+`experiments/AGENTS.md` first.
 
 ## Project Contract
 
@@ -88,8 +87,6 @@ ESI ingestion is not implemented. The ingestion workload handles Everef archives
   `refactor:`, or `fix:` followed by a capitalized action verb.
 - Commit bodies should use one `{prefix}: {Verb}...` line per change, without
   `Co-Authored-By:` trailers.
-- When faced with **any** architectural/design/coding decision, ask before proceeding instead
-  of coming up with some half-baked solution.
 
 ## Common Task Routing
 
