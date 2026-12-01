@@ -15,7 +15,17 @@ x-airflow-common: &airflow-common
     AIRFLOW__LOGGING__BASE_LOG_FOLDER: /opt/airflow/logs
     EVE_MARKET_INGESTION_FORCE_PULL: ${EVE_MARKET_INGESTION_FORCE_PULL:-false}
     EVE_MARKET_INGESTION_IMAGE: ${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}
+    EVE_MARKET_STORAGE_MODE: ${EVE_MARKET_STORAGE_MODE:-local}
+    EVE_MARKET_WRITER_POOL: ${EVE_MARKET_WRITER_POOL:-canonical_market_writer}
     EVE_MARKET_LOCAL_DATA_HOST_PATH: ${EVE_MARKET_LOCAL_DATA_HOST_PATH:?Set EVE_MARKET_LOCAL_DATA_HOST_PATH in infra/local/.env}
+    EVE_MARKET_EVEREF_BASE_URL: ${EVE_MARKET_EVEREF_BASE_URL:-}
+    EVE_MARKET_S3_BUCKET: ${EVE_MARKET_S3_BUCKET:-}
+    EVE_MARKET_S3_PREFIX: ${EVE_MARKET_S3_PREFIX:-}
+    EVE_MARKET_S3_ENDPOINT_URL: ${EVE_MARKET_S3_ENDPOINT_URL:-}
+    EVE_MARKET_S3_REGION: ${EVE_MARKET_S3_REGION:-}
+    AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+    AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
     POSTGRES_DB: ${POSTGRES_DB:-airflow}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in infra/local/.env}
     POSTGRES_USER: ${POSTGRES_USER:-airflow}
@@ -97,6 +107,21 @@ services:
     networks:
       - local_jobs
 
+  seaweedfs:
+    image: chrislusf/seaweedfs:${SEAWEEDFS_VERSION:?Set SEAWEEDFS_VERSION in infra/local/versions.txt}
+    profiles: ["s3"]
+    command:
+      - server
+      - -s3
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -dir=/data
+    ports:
+      - "${SEAWEEDFS_S3_HOST_BIND:-127.0.0.1}:${SEAWEEDFS_S3_HOST_PORT:-8333}:8333"
+    volumes:
+      - ./seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    networks:
+      - local_jobs
+
   airflow-init:
     <<: *airflow-common
     entrypoint: /bin/bash
@@ -109,7 +134,7 @@ services:
         chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/logs
         chown -R "${INGESTION_APP_UID:-10001}:${INGESTION_APP_GID:-10001}" /opt/eve-market/data
         chmod -R a+rwX /opt/eve-market/data
-        exec /entrypoint bash -c 'set -e; airflow db migrate; airflow users create --username "${AIRFLOW_ADMIN_USERNAME:-admin}" --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" --firstname Local --lastname Admin --role Admin --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" || true'
+        exec /entrypoint bash -c 'set -e; airflow db migrate; airflow pools set "${EVE_MARKET_WRITER_POOL:-canonical_market_writer}" 2 "Allows parallel market/reference ingestion while serializing against mart builds (pool_slots=2)"; airflow users create --username "${AIRFLOW_ADMIN_USERNAME:-admin}" --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" --firstname Local --lastname Admin --role Admin --email "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" || true'
 
   airflow-api-server:
     <<: *airflow-common

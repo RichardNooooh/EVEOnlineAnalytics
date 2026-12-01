@@ -3,7 +3,8 @@ status: accepted
 date: 2025-08-16
 tags:
   - data
-amended: []
+amended:
+  - 2026-11-26
 ---
 
 # ADR-002 - EVE Online Data Sources
@@ -19,8 +20,9 @@ exist for EVE market data at this fidelity.
 
 Use both sources in combination.
 
-- **everef.net** is the source of truth for historical market data: daily market history CSVs (covering
-  the full game history) and order book snapshots captured twice per hour.
+- **everef.net** is the source for historical daily market CSVs, unified reference
+  extracts, and archived order snapshots. Only market history and reference data
+  are collected daily by this workload. Order snapshots are manual.
 - **The EVE ESI API** is the source of truth for live and near-real-time data: market history by region/type
   and current order snapshots per region.
 - **Primary region focus:** The Forge (`region_id: 10000002`), which contains the Jita trade hub - the
@@ -62,4 +64,5 @@ Use both sources in combination.
 
 ## Amendments
 
-None.
+- 2026-11-26 - Record the [daily and manual Everef scope](../data_lifecycle.md).
+  ESI remains a source choice for future live ingestion, not a scheduled input.

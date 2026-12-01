@@ -17,8 +17,8 @@ positioning.
 
 - Prefer `docs/` first, then `README.md` only when user-facing overview changes.
 - Keep project framed as virtual economy analytics, not gaming tooling.
-- Preserve hard storage contract: DuckLake over Parquet files, PostgreSQL catalog for
-  production-style deployments, DuckDB as local/transient compute only.
+- Preserve the [storage contract](storage_layout.md): published Parquet on S3 or the
+  local filesystem, with DuckDB as transient compute.
 - Update ADRs before implementation when changing architecture decisions.
 - Cross-link source-specific semantics from docs to relevant dataset and ingestion
   contracts.

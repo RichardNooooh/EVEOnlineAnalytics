@@ -5,32 +5,26 @@
 BI-facing daily price mart published from
 `transformation/models/marts/mart_curated_daily_prices.sql`.
 
-This contract documents the first curated price publication used for local Compose-run
-Evidence and other read-only analytical consumers.
+Read-only consumers open the published Parquet selected by the shared mart manifest.
 
 ## Publication Contract
 
 - layer: curated
 - dataset name: `curated_daily_prices`
-- canonical table contract: DuckLake table backed by Parquet files
-- expected shared path: `<data-root>/datasets/ducklake/curated/curated_daily_prices`
-- writer: single dbt invocation materializing final curated table state for target publication scope
-- reader examples: Evidence BI, analytical ad hoc queries, downstream feature jobs
-
-dbt builds upstream candidate output in scratch DuckDB first, then materializes this
-final mart directly into curated DuckLake. Readers may observe the updated table before
-dbt data tests finish because dbt tests run after model materialization.
+- storage: published Parquet, private S3 by default or filesystem with `--local`
+- writer: the Airflow-controlled build and publication job
+- discovery: resolve `latest` once to obtain this mart and `curated_trade_volume`
 
 ## Grain And Keys
 
 - grain: one row per `(market_date, region_id, type_id)`
 - uniqueness expectation: no duplicate rows for `(market_date, region_id, type_id)`
-- primary replacement scope: `market_date`
+- publication scope: the complete mart, published together with `curated_trade_volume`
 - common reader filters: `market_date`, `region_id`, `type_id`
 
 ## Upstream Inputs
 
-- source publication: `raw.raw_market_history`
+- source publication: typed market-history Parquet
 - intermediate curated fact: `fact_market_history`
 - publishing model: `mart_curated_daily_prices`
 - semantic dependency: ESI `average` is treated as VWAP, not median
@@ -51,17 +45,12 @@ dbt data tests finish because dbt tests run after model materialization.
 
 ## Publication Steps
 
-1. dbt reads published raw DuckLake state through attached `raw_lake` alias.
-2. dbt builds `fact_market_history` in scratch DuckDB.
-3. dbt materializes `mart_curated_daily_prices` as `curated.curated_daily_prices` in attached curated DuckLake.
-4. dbt data tests validate the published relation after materialization.
-5. Evidence and other BI readers consume published curated table state.
+1. Build `fact_market_history` and both marts in scratch DuckDB from accepted inputs.
+2. Run the relevant dbt tests before publication.
+3. Write both Parquet outputs, then update the single `latest` manifest.
 
-## Local BI Consumption
-
-For supported local reviewer/demo flow, Compose-run Evidence should read this curated
-DuckLake publication under repo-root `.local/data` or equivalent mounted shared root.
-It should not read unpublished dbt scratch tables or a shared writable `.duckdb` file.
+A failed build or upload leaves the previously published pair visible. Readers
+use the manifest, not scratch relations or a glob over candidate outputs.
 
 ## Related Docs
 

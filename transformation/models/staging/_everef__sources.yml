@@ -3,18 +3,17 @@ version: 2
 sources:
   - name: everef
     description: >-
-      Canonical raw DuckLake tables published from Everef bulk archives, including
-      archived Fuzzwork snapshots. History is replaced per source market date;
-      snapshots are appended idempotently per source object; reference tables are
-      replaced from the latest full extract. Object tables record dataset-scoped lineage.
+      Market history, reference data, and optional order snapshots from Everef
+      bulk archives, including archived Fuzzwork snapshots.
     database: "{{ env_var('DBT_DUCKLAKE_ALIAS', 'raw_lake') }}"
     schema: raw
     tables:
       - name: raw_market_history
         description: >-
           Daily regional market history at (date, region_id, type_id) grain.
-          Each accepted source file atomically replaces its market date, including
-          corrections and removals. Prices are in ISK per unit; average means VWAP.
+          Each accepted source file replaces its market date. Republishes add
+          previously missing keys without changing existing rows. Prices are in
+          ISK per unit; average means VWAP.
         columns:
           - name: date
             data_type: date
@@ -293,7 +292,7 @@ sources:
         description: >-
           Dataset-scoped provenance for market-history archives, one row per
           source_ref_id. Identifies source URLs rather than immutable file versions;
-          source corrections can update the recorded object metadata.
+          a republished archive can update the recorded object metadata.
         columns:
           - name: source_ref_id
             data_type: varchar

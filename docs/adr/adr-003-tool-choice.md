@@ -11,6 +11,7 @@ amended:
   - 2026-05-12
   - 2026-05-22
   - 2026-06-11
+  - 2026-11-26
 ---
 
 # ADR-003 - Tools Used and Not Used
@@ -23,29 +24,28 @@ and the reasoning behind them are themselves part of the architecture record.
 
 This ADR is the canonical taxonomy for the stack.
 
-After the workload/platform repository split, this ADR records **workload-owned
-analytics tooling only**. Platform implementation choices such as infrastructure
-provisioning, cluster runtime, infra monitoring, and storage products belong in
-`homelab-data-platform`, not here.
+This ADR records analytics workload tools. The
+[runtime contract](../runtime_contract.md) specifies what a deployment must
+provide without prescribing how its infrastructure is provisioned.
 
 ## Decision
 
 The stack is defined by the two tables below.
 
-### Tools in use
+### Selected tools
 
 | Layer | Tool | Justification |
 |---|---|---|
 | **Orchestration** | Airflow | Industry-standard DAG orchestrator for ingestion, dbt, and ML jobs. |
-| **Ingestion** | Python + dlt | Lightweight, code-first ingestion approach for everef.net archives and the ESI API. See ADR-004 and ADR-005. |
-| **Storage** | DuckLake over Parquet files | Shared analytical storage holds DuckLake data files, contracts, artifacts, and logs. DuckLake catalog metadata is durable state and should use PostgreSQL in production-style deployments. See ADR-007 and ADR-008. |
-| **Compute** | DuckDB (local or transient only) | Embedded analytical engine used for local development and single-writer batch jobs. DuckDB databases are scratch state, not cluster-shared persistent storage. See ADR-007. |
-| **Transformation** | dbt | SQL-first transformation with built-in lineage, testing, and documentation; reads DuckLake-backed raw table state from local/transient DuckDB compute and can materialize final curated DuckLake tables directly. |
-| **BI** | Evidence OSS | Static BI and case-study site built from markdown, SQL, and version-controlled data outputs; self-hosted builds fit the portfolio publishing model without adding another durable analytics store. |
+| **Ingestion** | Python | Source-specific download, validation, and file publication for Everef archives. See ADR-005 and ADR-013. |
+| **Storage** | Parquet on S3 or the local filesystem | Canonical typed inputs and published marts, with compressed source originals retained separately for replay. See ADR-013. |
+| **Compute** | DuckDB (local or transient only) | Embedded analytical engine for queries and batch jobs. Work databases belong on scratch. |
+| **Transformation** | dbt | Builds and tests marts in scratch DuckDB before the publisher exposes both Parquet outputs. |
+| **BI** | Evidence OSS | Static BI and case-study site built from Markdown, SQL, and published analytical outputs. |
 | **ML Experiment Tracking** | MLflow | Tracks experiments, parameters, metrics, and model artifacts; integrates cleanly with Python training scripts and serves as the model registry. |
 | **ML Serving** | BentoML | Packages trained models as REST APIs with health checks and rolling restarts. |
 | **Model Monitoring** | Evidently | Generates data drift and model performance reports as part of the analytics workload. |
-| **Cloud Proof - Managed Warehouse** | Snowflake (trial only) | Managed warehouse proof-of-concept kept as a scoped analytics-side compatibility path rather than a steady-state runtime. |
+| **Cloud Proof - Managed Warehouse** | Snowflake (optional, on demand) | A separate portfolio exercise, not an ingestion or publication dependency. |
 | **Runtime Bootstrap** | mise | Bootstraps non-Python runtime/toolchain entrypoints: Python and `uv`. |
 | **Python Project & Tool Management** | uv | Manages scoped Python environments, lockfiles, and Python CLI tools such as `ruff`, `ty`, `sqlfluff`, `dbt`, and `pytest`. |
 | **Local Validation** | pre-commit | Runs repo-scoped validation before commit. |
@@ -57,7 +57,8 @@ The stack is defined by the two tables below.
 |---|---|
 | **Airbyte** | Removed after evaluation. The project has two well-defined source types, does not need Airbyte's platform overhead, and is moving toward explicit single-writer dataset publication rather than syncs into a mutable destination warehouse. See ADR-004 and ADR-005. |
 | **Great Expectations** | Overlaps with dbt tests. dbt tests cover schema, business logic, freshness, and custom assertions sufficiently for this project's scope. |
-| **DVC** | DuckLake tables, catalog metadata, contracts, manifests, and MLflow already cover persisted analytical data and model artifacts. DVC would add a parallel versioning system with no clear incremental benefit at this scale. |
+| **DVC** | Retained source archives, published Parquet, and the mart manifest meet the workload's storage needs. A second versioning system is not needed. |
+| **dlt** | Everef uses explicit Python ingestion. The Parquet publisher does not need a generic extraction or loading framework. |
 | **Tableau** | Evidence OSS is the sole BI and case-study publishing surface. Tableau would duplicate the reporting layer and split effort across two presentation stacks. |
 | **PowerBI** | Evidence OSS is the sole BI and case-study publishing surface. Adding PowerBI provides no incremental portfolio value and splits effort. |
 
@@ -93,11 +94,8 @@ The stack is defined by the two tables below.
   - Static site generation from markdown, SQL, and exported analytical outputs better fits
     the repo's code-first portfolio positioning and self-hosted publishing model.
 
-- 2026-05-22 - Remove split-out platform tooling from the workload tool taxonomy
-  - Following the workload/platform repository split, ADR-003 now records only
-    workload-owned analytics tooling.
-  - Platform tooling and implementation-specific products such as infra monitoring,
-    storage vendors, and infrastructure automation are left to `homelab-data-platform`.
+- 2026-05-22 - Limit the tool taxonomy to the analytics workload
+  - Removed deployment tooling from the taxonomy.
 
 - 2026-06-11 - Clarified mise/uv tool management boundary
   - The earlier taxonomy described `mise` as the tool version manager for all
@@ -108,3 +106,7 @@ The stack is defined by the two tables below.
     lockfiles, and Python CLI tools (`ruff`, `ty`, `sqlfluff`, `dbt`, `pytest`).
   - CI may pre-install Python CLI tools with `uv tool install` before invoking
     them through `uvx` for clean validation output.
+
+- 2026-11-26 - Adopt S3-first Parquet
+  - [ADR-013](adr-013-s3-first-parquet-publication.md) replaces the analytical
+    catalog and acquisition ledger with file publication.

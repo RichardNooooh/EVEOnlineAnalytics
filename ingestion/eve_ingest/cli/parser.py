@@ -3,6 +3,7 @@ import argparse
 from eve_ingest.cli.config_builders import (
     build_ducklake_bootstrap_config,
     build_everef_config,
+    build_everef_market_history_config,
     build_everef_references_config,
 )
 from eve_ingest.logging_config import log_cli_run_start
@@ -104,16 +105,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     everef_market_history_parser = everef_subparsers.add_parser(
         "market-history",
-        help="Ingest daily market history CSV archives.",
+        help="Ingest daily market history CSV archives to Parquet.",
         parents=[
-            shared_parents["date_range"],
-            shared_parents["runtime"],
-            shared_parents["ducklake"],
+            shared_parents["optional_date_range"],
+            shared_parents["parquet_storage"],
+            shared_parents["everef_http"],
         ],
     )
     everef_market_history_parser.set_defaults(
         handler=_run_pipeline,
-        config_builder=build_everef_config,
+        config_builder=build_everef_market_history_config,
         pipeline_module="eve_ingest.sources.everef.market_history",
     )
 
@@ -149,11 +150,49 @@ def build_parser() -> argparse.ArgumentParser:
 
     everef_references_parser = everef_subparsers.add_parser(
         "references",
-        help="Ingest latest EVE reference data tarball.",
+        help="Acquire dated Everef reference-data archives and publish typed Parquet.",
+        conflict_handler="resolve",
         parents=[
-            shared_parents["runtime"],
-            shared_parents["ducklake"],
+            shared_parents["parquet_storage"],
+            shared_parents["everef_http"],
         ],
+    )
+    everef_references_parser.add_argument(
+        "--http-timeout-seconds",
+        default=60.0,
+        type=float,
+        help="Per-request HTTP timeout in seconds.",
+    )
+    everef_references_parser.add_argument(
+        "--history",
+        action="store_true",
+        default=False,
+        help="Backfill all available dated reference archives in the selected range.",
+    )
+    everef_references_parser.add_argument(
+        "--replay-originals",
+        action="store_true",
+        default=False,
+        help=(
+            "Project typed reference Parquet offline from already-retained originals listed in "
+            "state/everef/reference-data/archives.json without making HTTP requests to Everef."
+        ),
+    )
+    everef_references_parser.add_argument(
+        "--start-date",
+        default=None,
+        help="Inclusive YYYY-MM-DD start date for --history (defaults to 2023-04-29) or --replay-originals.",
+    )
+    everef_references_parser.add_argument(
+        "--end-date",
+        default=None,
+        help="Optional inclusive YYYY-MM-DD end date for --history or --replay-originals (blank means unbounded).",
+    )
+    everef_references_parser.add_argument(
+        "--download-workers",
+        default=1,
+        type=int,
+        help="Maximum concurrent reference archive downloads.",
     )
     everef_references_parser.set_defaults(
         handler=_run_pipeline,
@@ -211,6 +250,18 @@ def _build_shared_parents() -> dict[str, argparse.ArgumentParser]:
         help="Inclusive YYYY-MM-DD date.",
     )
 
+    optional_date_range_parent = argparse.ArgumentParser(add_help=False)
+    optional_date_range_parent.add_argument(
+        "--start-date",
+        default=None,
+        help="Optional inclusive YYYY-MM-DD start date (pair with --end-date; omit both for full refresh from 2022-06-01).",
+    )
+    optional_date_range_parent.add_argument(
+        "--end-date",
+        default=None,
+        help="Optional inclusive YYYY-MM-DD end date (pair with --start-date; omit both for full refresh from 2022-06-01).",
+    )
+
     runtime_parent = argparse.ArgumentParser(add_help=False)
     runtime_parent.add_argument(
         "--data-root",
@@ -262,8 +313,63 @@ def _build_shared_parents() -> dict[str, argparse.ArgumentParser]:
         help="DuckDB Postgres extension pool acquire mode.",
     )
 
+    parquet_storage_parent = argparse.ArgumentParser(add_help=False)
+    parquet_storage_parent.add_argument(
+        "--local",
+        action="store_true",
+        default=False,
+        help="Use a local filesystem data root instead of private S3 (requires no AWS credentials).",
+    )
+    parquet_storage_parent.add_argument(
+        "--data-root",
+        default=None,
+        help="Local filesystem data root used with --local (defaults to EVE_MARKET_DATA_ROOT or /opt/eve-market/data).",
+    )
+    parquet_storage_parent.add_argument(
+        "--s3-bucket",
+        default=None,
+        help="Private S3 bucket name for durable storage (defaults to EVE_MARKET_S3_BUCKET).",
+    )
+    parquet_storage_parent.add_argument(
+        "--s3-prefix",
+        default=None,
+        help="Optional S3 key prefix under the bucket (defaults to EVE_MARKET_S3_PREFIX).",
+    )
+    parquet_storage_parent.add_argument(
+        "--s3-endpoint-url",
+        default=None,
+        help="Optional S3-compatible endpoint URL such as SeaweedFS (defaults to EVE_MARKET_S3_ENDPOINT_URL).",
+    )
+    parquet_storage_parent.add_argument(
+        "--s3-region",
+        default=None,
+        help="Optional S3 region name (defaults to EVE_MARKET_S3_REGION or AWS defaults).",
+    )
+
+    everef_http_parent = argparse.ArgumentParser(add_help=False)
+    everef_http_parent.add_argument(
+        "--everef-base-url",
+        default=None,
+        help="Base URL for Everef archives (defaults to EVE_MARKET_EVEREF_BASE_URL or https://data.everef.net).",
+    )
+    everef_http_parent.add_argument(
+        "--http-timeout-seconds",
+        default=30.0,
+        type=float,
+        help="Per-request HTTP timeout in seconds.",
+    )
+    everef_http_parent.add_argument(
+        "--http-max-retries",
+        default=3,
+        type=int,
+        help="Maximum HTTP retry attempts for transient errors.",
+    )
+
     return {
         "date_range": date_range_parent,
+        "optional_date_range": optional_date_range_parent,
         "runtime": runtime_parent,
         "ducklake": ducklake_parent,
+        "parquet_storage": parquet_storage_parent,
+        "everef_http": everef_http_parent,
     }

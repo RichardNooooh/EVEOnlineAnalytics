@@ -18,6 +18,7 @@ research artifacts.
 - If an experiment validates a schema or semantic quirk, link it from relevant docs or
   contracts.
 - Do not introduce durable shared `.duckdb` files here.
+- Use published Parquet for new analytical inputs and local DuckDB for compute.
 
 ## Notebook Workflow
 
@@ -27,6 +28,12 @@ research artifacts.
   current context. Follow its applicable workflow.
 - The active runtime is the source of truth: make notebook changes through the
   `marimo-pair` runtime workflow rather than editing the `.py` file directly.
+- Work incrementally in checkpoints rather than authoring an entire exploratory
+  notebook in one pass: build and run one logical section or analytical stage at
+  a time, then pause so the user can inspect live outputs, adjust code directly,
+  and steer the next step.
+- Leave Marimo cells unnamed (`_`) by default; only assign a cell name when it is
+  genuinely important to identify by name.
 - For user edits in Neovim, launch marimo with `--watch` so external saves reach
   the session. Dependent cells become stale under the default manual execution
   behavior; run them as needed without changing autorun configuration.
@@ -39,6 +46,10 @@ research artifacts.
   boundaries that are genuinely clearer, not merely to make unit testing convenient.
   Separate meaningful analytical stages rather than using grab-bag functions or one
   giant inlined loop.
+- Structure notebooks as a readable narrative with numbered logical sections
+  (`## 1. ...`, `## 2. ...`), concise markdown exposition, and supporting
+  visualizations so a reader can grasp the notebook's arc in a few seconds from
+  its outline.
 - Use `_temporary` names for cell-private intermediates and public names only for
   useful cross-cell dependencies. Every dataframe variable name contains `df`,
   preferably as a suffix:
@@ -51,9 +62,11 @@ research artifacts.
 - Prefer conventional statistical displays for the analytical question: histograms
   for distributions, scatterplot matrices for joint exploration, and correlation
   heatmaps for pairwise relationships. Deviate for a demonstrated analytical or
-  usability need. Use Plotly for curated charts and native Marimo tables, controls,
-  layouts, and reactive dependencies; use `mo.ui.data_explorer` for open-ended
-  exploration when useful. Do not add Altair.
+  usability need. Prefer **Altair** wrapped in `mo.ui.altair_chart(...)` for
+  curated charts in Marimo alongside native Marimo tables, controls, layouts, and
+  reactive dependencies; use `mo.ui.data_explorer` for open-ended exploration when
+  useful. Reserve Plotly for existing notebooks or chart types Altair cannot
+  cleanly express.
 - Prefer one purposeful output per cell and avoid redundant explorers or tables;
   use exact-record tables for a concrete analytical question. Deliberately compose
   related outputs when meaningful. Keep calculations upstream so browsing does not
@@ -76,10 +89,13 @@ research artifacts.
   item_rows_df = history_df.filter(pl.col("type_name") == item_picker.value)
   ```
 
-- Build justified Plotly charts directly in a cell; use a private `_figure` when
-  construction needs a variable. A plain `px.scatter(...)` can be the final
-  expression without a wrapper unless Python-side selection is used. Plot factories
-  and separate plotting-function cells are not required.
+- Build Altair charts directly in a cell and wrap them with `mo.ui.altair_chart(...)`
+  instead of returning bare `alt.Chart` objects (enabling native Marimo rendering
+  and reactive `.value` selection). When displaying multiple charts backed by
+  different dataframes, wrap each chart in its own `mo.ui.altair_chart(...)` and
+  arrange them with `mo.vstack(...)` / `mo.hstack(...)` rather than `alt.vconcat`
+  or `alt.hconcat`. Use a private `_chart` variable when construction needs a
+  variable; plot factories and separate plotting-function cells are not required.
 
 ## Current Evidence
 
