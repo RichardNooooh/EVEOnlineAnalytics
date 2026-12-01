@@ -1,6 +1,5 @@
 ---
-status: superseded
-superseded_by: ADR-013
+status: accepted
 date: 2026-05-13
 tags:
   - data
@@ -10,8 +9,6 @@ amended: []
 ---
 
 # ADR-009 - Raw Source-File Ledger Backends
-
-Superseded by [ADR-013](adr-013-s3-first-parquet-publication.md).
 
 ## Context
 

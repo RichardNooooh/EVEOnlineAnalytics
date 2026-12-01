@@ -13,23 +13,8 @@ from eve_market_airflow.container_logs import ContainerLogLevelRouter
 DATA_ROOT = "/opt/eve-market/data"
 DLT_SCRATCH_ROOT = "/scratch"
 DEFAULT_LOCAL_DATA_HOST_PATH = "/tmp/eve-market-local-data"
-DEFAULT_CANONICAL_WRITER_POOL = "canonical_market_writer"
 POSTGRES_HOST = os.environ.get("EVE_MARKET_LOCAL_POSTGRES_HOST", "postgres")
 INGESTION_IMAGE = os.environ.get("EVE_MARKET_INGESTION_IMAGE", "eve-market-ingestion:local")
-VALID_STORAGE_MODES = frozenset({"s3", "local"})
-_S3_FORWARDED_ENV_VARS = (
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_S3",
-    "EVE_MARKET_S3_BUCKET",
-    "EVE_MARKET_S3_PREFIX",
-    "EVE_MARKET_S3_ENDPOINT_URL",
-    "EVE_MARKET_S3_REGION",
-)
 
 
 class SeverityAwareDockerOperator(DockerOperator):
@@ -99,197 +84,6 @@ def ducklake_pg_pool_wait_timeout_millis() -> str:
 
 def ducklake_pg_pool_acquire_mode() -> str:
     return os.environ.get("EVE_DUCKLAKE_PG_POOL_ACQUIRE_MODE", "wait")
-
-
-def docker_network() -> str:
-    return os.environ.get("EVE_MARKET_DOCKER_NETWORK", "eve-market-airflow-local")
-
-
-def canonical_writer_pool() -> str:
-    pool = os.environ.get("EVE_MARKET_WRITER_POOL", DEFAULT_CANONICAL_WRITER_POOL).strip()
-    return pool or DEFAULT_CANONICAL_WRITER_POOL
-
-
-def storage_mode() -> str:
-    mode = os.environ.get("EVE_MARKET_STORAGE_MODE", "s3").strip().lower()
-    if mode not in VALID_STORAGE_MODES:
-        raise ValueError(f"EVE_MARKET_STORAGE_MODE must be one of {sorted(VALID_STORAGE_MODES)}, got {mode!r}")
-    return mode
-
-
-def parquet_ingestion_command_args() -> list[str]:
-    mode = storage_mode()
-    if mode == "local":
-        args = ["--local", "--data-root", DATA_ROOT]
-    else:
-        args = []
-        s3_bucket = os.environ.get("EVE_MARKET_S3_BUCKET", "").strip()
-        if s3_bucket:
-            args.extend(["--s3-bucket", s3_bucket])
-        s3_prefix = os.environ.get("EVE_MARKET_S3_PREFIX", "").strip()
-        if s3_prefix:
-            args.extend(["--s3-prefix", s3_prefix])
-        s3_endpoint_url = os.environ.get("EVE_MARKET_S3_ENDPOINT_URL", "").strip()
-        if s3_endpoint_url:
-            args.extend(["--s3-endpoint-url", s3_endpoint_url])
-        s3_region = os.environ.get("EVE_MARKET_S3_REGION", "").strip()
-        if s3_region:
-            args.extend(["--s3-region", s3_region])
-
-    everef_base_url = os.environ.get("EVE_MARKET_EVEREF_BASE_URL", "").strip()
-    if everef_base_url:
-        args.extend(["--everef-base-url", everef_base_url])
-    return args
-
-
-def parquet_ingestion_environment() -> dict[str, str]:
-    env = {
-        "HOME": f"{DLT_SCRATCH_ROOT}/home",
-        "TMPDIR": f"{DLT_SCRATCH_ROOT}/tmp",
-        "INGEST_LOG_LEVEL": os.environ.get("INGEST_LOG_LEVEL", "DEBUG"),
-    }
-    if storage_mode() == "s3":
-        for name in _S3_FORWARDED_ENV_VARS:
-            value = os.environ.get(name, "").strip()
-            if value:
-                env[name] = value
-    return env
-
-
-def parquet_ingestion_mounts() -> list[Mount]:
-    if storage_mode() == "local":
-        return [
-            Mount(
-                source=local_data_host_path(),
-                target=DATA_ROOT,
-                type="bind",
-            )
-        ]
-    return []
-
-
-def build_parquet_ingestion_task(
-    *,
-    task_id: str,
-    command: list[str],
-    pool: str | None = None,
-    pool_slots: int = 1,
-) -> DockerOperator:
-    operator_kwargs: dict[str, Any] = {
-        "task_id": task_id,
-        "image": INGESTION_IMAGE,
-        "command": command,
-        "docker_url": "unix://var/run/docker.sock",
-        "network_mode": docker_network(),
-        "environment": parquet_ingestion_environment(),
-        "mount_tmp_dir": False,
-        "mounts": parquet_ingestion_mounts(),
-        "force_pull": should_force_pull(),
-        "auto_remove": "success",
-        "retries": 0,
-        "retry_delay": timedelta(minutes=5),
-        "execution_timeout": timedelta(hours=2),
-    }
-    if pool is not None:
-        operator_kwargs["pool"] = pool
-        operator_kwargs["pool_slots"] = pool_slots
-    return SeverityAwareDockerOperator(**operator_kwargs)
-
-
-def build_parquet_backfill_dag(
-    *,
-    dag_id: str,
-    command_name: str,
-    tags: list[str],
-    has_date_range: bool = True,
-    use_writer_pool: bool = True,
-):
-    command = ["everef", command_name]
-    if has_date_range:
-        command.extend(
-            [
-                "--start-date",
-                "{{ params.start_date or '' }}",
-                "--end-date",
-                "{{ params.end_date or '' }}",
-            ]
-        )
-    command.extend(parquet_ingestion_command_args())
-
-    task_id = f"sync_raw_{command_name.replace('-', '_')}"
-
-    params = (
-        {
-            "start_date": Param("2022-06-01", type=["null", "string"]),
-            "end_date": Param(None, type=["null", "string"]),
-        }
-        if has_date_range
-        else None
-    )
-    pool = canonical_writer_pool() if use_writer_pool else None
-
-    @dag(
-        dag_id=dag_id,
-        schedule=None,
-        start_date=datetime(2026, 1, 1),
-        catchup=False,
-        max_active_runs=1,
-        tags=tags,
-        params=params,
-    )
-    def _backfill():
-        build_parquet_ingestion_task(
-            task_id=task_id,
-            command=command,
-            pool=pool,
-            pool_slots=1,
-        )
-
-    return _backfill()
-
-
-def build_parquet_reference_backfill_dag(
-    *,
-    dag_id: str,
-    tags: list[str],
-    default_start_date: str | None = "2023-04-29",
-    default_end_date: str | None = None,
-    use_writer_pool: bool = True,
-):
-    command = [
-        "everef",
-        "references",
-        "--history",
-        "--start-date",
-        "{{ params.start_date or '' }}",
-        "--end-date",
-        "{{ params.end_date or '' }}",
-        *parquet_ingestion_command_args(),
-    ]
-    params = {
-        "start_date": Param(default_start_date, type=["null", "string"]),
-        "end_date": Param(default_end_date, type=["null", "string"]),
-    }
-    pool = canonical_writer_pool() if use_writer_pool else None
-
-    @dag(
-        dag_id=dag_id,
-        schedule=None,
-        start_date=datetime(2026, 1, 1),
-        catchup=False,
-        max_active_runs=1,
-        tags=tags,
-        params=params,
-    )
-    def _backfill_references():
-        build_parquet_ingestion_task(
-            task_id="sync_raw_references",
-            command=command,
-            pool=pool,
-            pool_slots=1,
-        )
-
-    return _backfill_references()
 
 
 def shared_ingestion_command_args() -> list[str]:
@@ -427,7 +221,7 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 *shared_ingestion_command_args(),
             ],
         )
-        market_history = build_parquet_ingestion_task(
+        market_history = build_ingestion_task(
             task_id="sync_raw_market_history",
             command=[
                 "everef",
@@ -436,10 +230,8 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 "{{ params.start_date }}",
                 "--end-date",
                 "{{ params.end_date }}",
-                *parquet_ingestion_command_args(),
+                *shared_ingestion_command_args(),
             ],
-            pool=canonical_writer_pool(),
-            pool_slots=1,
         )
         fuzzwork_orders = build_ingestion_task(
             task_id="sync_raw_fuzzwork_orders",
@@ -453,11 +245,9 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
                 *shared_ingestion_command_args(),
             ],
         )
-        references = build_parquet_ingestion_task(
+        references = build_ingestion_task(
             task_id="sync_raw_references",
-            command=["everef", "references", *parquet_ingestion_command_args()],
-            pool=canonical_writer_pool(),
-            pool_slots=1,
+            command=["everef", "references", *shared_ingestion_command_args()],
         )
 
         bootstrap_raw >> [market_orders, market_history, fuzzwork_orders, references]

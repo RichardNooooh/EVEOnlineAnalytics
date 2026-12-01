@@ -13,8 +13,7 @@ manifests.
 
 ## Dataset Rules
 
-- Published Parquet is the system of record. Read `../docs/storage_layout.md` for
-  file layout and `latest` publication rules.
+- DuckLake tables backed by Parquet files are the system of record.
 - Contracts and manifests describe publication state, schema expectations, and reader
   assumptions.
 - Dataset publication must preserve single-writer semantics for each publication

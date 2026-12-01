@@ -5,8 +5,7 @@ tags:
   - ingestion
   - everef
   - dlt
-amended:
-  - 2026-11-26
+amended: []
 ---
 
 # ADR-005 - Use a Custom Everef Ingestion Boundary
@@ -31,7 +30,8 @@ Validation against the Everef market-history endpoint showed:
 This is evidence for a broader source-boundary decision, not only a tooling limitation.
 Everef ingestion also requires deterministic URL construction, explicit HTTP probe
 metadata, endpoint-specific archive parsing, source-specific validation, handling late
-archive revisions, and publication under the repository's single-writer contract.
+archive revisions, and publication into DuckLake under the repository's single-writer
+contract.
 
 ## Decision
 
@@ -42,12 +42,15 @@ Everef archive discovery mechanism.
 The custom Everef boundary owns:
 
 - endpoint definitions, date iteration, and deterministic URL construction
-- source discovery and the market-history row-count comparison
+- explicit HTTP probe metadata such as status, `Content-Length`, `Last-Modified`, and `ETag`
 - endpoint-specific parsing for compressed files and archives
 - source-specific validation, missing-file policy, and late-revision detection
-- handoff to the file publication rules in [ADR-013](adr-013-s3-first-parquet-publication.md)
+- handoff to DuckLake publication semantics for the relevant dataset scope
 
-Everef ingestion uses explicit Python jobs, not a generic filesystem crawler.
+`dlt` may still be used where helpful for pipeline wiring and for other sources. This ADR
+does not claim that Everef is incompatible with `dlt.sources.filesystem`; it states only
+that wildcard and recursive HTTP discovery are not stable enough to be the canonical
+Everef acquisition path.
 
 Every custom abstraction must either represent an Everef-specific source concept or a
 project-specific publication contract. Generic concerns should remain delegated to
@@ -58,20 +61,27 @@ established libraries.
 ### Positive
 
 - Acquisition behavior matches the source's deterministic URL contract.
-- The accepted row-count index supports skip logic without reopening every market file.
+- Probe metadata can support skip logic, auditability, and late-revision handling.
 - Archive parsing and validation stay close to Everef-specific semantics.
+- The ingestion boundary stays aligned with DuckLake publication rules.
 
 ### Negative
 
 - The project maintains source-specific acquisition and parsing code.
 - More behavior must be tested in the custom ingestion package.
 
+### Neutral
+
 - Exact known Everef files remain accessible through standard HTTP tooling.
+- This decision does not prohibit using `dlt` for ESI or for sources with reliable
+  object-store-like discovery semantics.
 
 ## References
 
-- [Architecture](../architecture.md)
-- [Ingestion guide](../../ingestion/README.md)
-- [ADR-013](adr-013-s3-first-parquet-publication.md)
+- `docs/architecture.md`
+- `ingestion/ingest/sources/everef/client.py`
+- `ingestion/ingest/sources/everef/market_history.py`
+- `ingestion/ingest/archive/tarball.py`
+- `ingestion/ingest/publishers/ducklake.py`
 - https://dlthub.com/docs/dlt-ecosystem/verified-sources/filesystem
 - https://filesystem-spec.readthedocs.io/en/latest/api.html

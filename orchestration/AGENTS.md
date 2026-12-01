@@ -8,13 +8,13 @@ task dependencies.
 - `../AGENTS.md`
 - `../ingestion/AGENTS.md` for ingestion DAGs
 - `../transformation/AGENTS.md` for dbt DAGs
-- `../docs/runtime_contract.md` for deployment and runtime requirements
+- `../docs/architecture.md` for deployment/runtime assumptions
 - `../infra/local/README.md` for the local analytics harness
 
 ## Airflow Role
 
 - Airflow schedules ingestion, transforms, training, predictions, and monitoring.
-- Ingestion tasks run source-specific Python jobs.
+- Ingestion tasks run Python + dlt source-specific pipelines.
 - Transform tasks run dbt with local/transient DuckDB work databases only.
 - Training and model jobs should use MLflow for experiment tracking when implemented.
 - Monitoring jobs should use Evidently for data and prediction drift when implemented.
@@ -22,26 +22,23 @@ task dependencies.
 ## Runtime Rules
 
 - Do not mount shared RWX storage for writable DuckDB work databases.
-- Route canonical S3 writes through one Airflow deployment using the 2-slot
-  `canonical_market_writer` pool (`EVE_MARKET_WRITER_POOL`, `slots=2`).
-  Market-history and reference ingestion write disjoint prefixes and each
-  acquire `pool_slots=1` (so they can run in parallel), while mart builds
-  acquire `pool_slots=2` so ingestion and manual backfills never overlap with a
-  mart build.
-- Failed selected input refreshes, builds, tests, or uploads leave `latest` unchanged.
+- Use shared NFS only for DuckLake data files, contracts/manifests, artifacts, and logs.
+- Keep publication scopes single-writer.
 - Respect ESI rate limits and `Expires` headers in scheduled ingestion.
 
-## Run Scope
+## Backfill DAG Structure
 
-- Daily: refresh market history and references, then build and test both marts.
-- Manual: backfill market history (`backfill_market_history`), sync the newest
-  dated reference archive (`sync_references`), and backfill reference history
-  (`backfill_references`) inside `canonical_market_writer`. Keep Everef and
-  Fuzzwork order ingestion (`backfill_market_orders`, `backfill_fuzzwork_orders`)
-  separately runnable, unscheduled, and outside `canonical_market_writer`.
+Backfill DAGs use a shared factory pattern to eliminate duplication:
+
+- `include/dag_utils.py` — shared constants, helpers (`local_data_host_path()`, `raw_ledger_url()`, etc.), and `build_backfill_dag()` factory.
+- `dags/backfill_dags.py` — single file that registers all backfill DAGs via a config list + `globals()` loop.
+- `dags/.airflowignore` — excludes `include/` from DAG bag parsing.
+
+To add a new backfill DAG, append a config dict to `_DAG_CONFIGS` in `dags/backfill_dags.py`.
+Set `has_date_range: False` for sources that don't accept `--start-date`/`--end-date` args (e.g., references).
 
 ## Deployment Notes
 
-- PostgreSQL stores Airflow metadata. Compose supplies its own instance.
-- Keep deployment-specific settings outside the DAG definitions.
+- Airflow metadata uses an external PostgreSQL service managed by the platform repo.
+- Production deployment configuration belongs in `homelab-data-platform`.
 - Airflow logs may live on shared NFS.

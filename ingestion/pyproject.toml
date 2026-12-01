@@ -5,7 +5,6 @@ description = "Ingestion package for eve-market."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "boto3>=1.44.7",
     "dlt[ducklake,http]>=1.27.0",
     "duckdb>=1.5.3",
     "pandas>=3.0.2",

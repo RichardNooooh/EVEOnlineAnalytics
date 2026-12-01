@@ -67,8 +67,19 @@ default is two warm repetitions for each of four inputs, both L1/L2 costs,
 and penalty multipliers `0.5`, `1`, and `2`. Expect several minutes because
 the slow sktime baseline is intentionally included.
 
-The benchmark does not yet prepare live inputs from published Parquet. Use the
-frozen-input replay above.
+## Benchmark Current Local Inputs
+
+Omit `--inputs` to execute the notebook's read-only input, calendar, feature,
+and PELT-row preparation cells, resolved by cell ID. The runner supplies a
+minimal Polars/NumPy namespace and does not load notebook-only viewer or
+profiling packages. This requires the local dbt build and DuckLake access
+described in the parent experiments README:
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 \
+experiments/.venv/bin/python -B \
+  experiments/pelt-library-benchmark/benchmark.py
+```
 
 ## Outputs and Timing Semantics
 

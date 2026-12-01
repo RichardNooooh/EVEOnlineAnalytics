@@ -20,8 +20,6 @@ or ML feature transforms.
 - Prefer schema YAML tests or `tests/` when adding dbt tests.
 - Any DuckDB work database used by dbt must live on local or transient scratch, never
   shared RWX NFS.
-- Select both market marts, their dependencies, and relevant tests for the daily
-  build. Test in scratch before publishing the pair through `latest`.
 
 ## Model Layers
 

@@ -1,28 +1,65 @@
 # Ingestion
 
-Source-specific Python jobs download Everef archives, retain compressed
-originals, and publish typed Parquet. Airflow owns canonical S3 writes.
-`--local` selects a filesystem data root with the same logical layout.
+Standalone Python project for source-specific extraction and publication.
 
-| Job | Trigger and scope |
-|---|---|
-| Market history | Unbounded daily check of all listed dates since June 1, 2022 against accepted counts (`accepted-counts.json`), plus bounded date-range backfills. Skips unchanged and unlisted dates without downloads, accepts valid partial growth at actual validated counts, and fails with an error on any smaller replacement attempt. |
-| References | Resolves the newest dated archive from Everef's `/reference-data/history/` index (byte-identical to `reference-data-latest.tar.xz`), retains the compressed original at `originals/everef/reference-data/{YYYY-MM-DD}.tar.xz`, indexes metadata in `state/everef/reference-data/archives.json`, and publishes typed Parquet: 6 current dimensions + same-extract manufacturing & publication status behind atomic `typed/everef/reference-data/latest.json`, plus Hive-partitioned content-addressed history indexed by `typed/everef/reference-data/extracts.parquet`. Historical mode (`--history`) backfills all available dated extracts from April 29, 2023 onward (including partial early extracts) without rolling back `latest.json`. Offline replay mode (`--replay-originals`) makes zero HTTP calls and projects typed Parquet directly from already-retained originals listed in `archives.json`. |
-| Everef and Fuzzwork order snapshots | Manual only. Preserve distinct snapshots and make replay of the same snapshot idempotent. |
+## Docker Compose (Primary Dev Path)
 
-The first S3 or local backfill can reuse compressed Everef market files already
-placed under `originals/everef/market-history/{YYYY-MM-DD}.csv.bz2`. Presence of
-an original alone never marks a date accepted: ingestion validates it under the
-same rules and compares its validated row count (`local_rows`) against Everef's
-`totals.json`. Matching archives are reused without downloading; archives with
-`local_rows > totals[date]` log a clear warning and are reused without
-shrinking; archives with `local_rows < totals[date]` trigger a redownload from
-Everef (still refusing any shrink below `local_rows`); and corrupt or invalid
-originals fail validation. Existing database rows are not needed for seeding. A
-fresh local run can download directly from Everef instead.
+Primary execution path is the `infra/local/compose.yml` stack. Ingestion runs
+inside Airflow via `DockerOperator`. See `infra/local/README.md` for setup.
 
-The [data lifecycle](../docs/data_lifecycle.md) specifies each validation and
-replacement rule. The [storage layout](../docs/storage_layout.md) distinguishes
-retained originals, accepted inputs, state indexes, and staged outputs. Fetch
-details belong in Airflow logs. See the [Compose runbook](../infra/local/README.md)
-for end-to-end verification.
+Backfill DAGs in `orchestration/dags/backfill_dags.py` pass CLI args to the
+ingestion container image. All runtime state (dlt scratch, temp files) goes to
+ephemeral `/scratch` inside the container. Durable data lands under repo
+`.local/data/`, mounted at `/opt/eve-market/data` inside the container.
+
+Production-style Kubernetes deployment lives in
+[`homelab-data-platform`](https://github.com/RichardNooooh/HomeLabDataPlatform).
+This repo only provides the local Docker Compose demo harness.
+
+## Building the Image
+
+```bash
+docker build -f Dockerfile -t eve-market-ingestion:local .
+```
+
+Container entrypoint is `eve-ingest`, so pass normal CLI args after the
+image name.
+
+## Storage Layout
+
+- **Raw files**: cached under `/opt/eve-market/data/raw_files/`, backed by
+  repo `.local/data/raw_files/`.
+- **DuckLake datasets**: published under
+  `/opt/eve-market/data/datasets/ducklake/raw/`, backed by
+  repo `.local/data/datasets/ducklake/raw/`.
+- **Catalog**: PostgreSQL (local postgres service in compose stack) for mounted
+  storage. Local SQLite catalog is for smoke tests only.
+
+## Useful Flags
+
+- `--start-date`, `--end-date`: inclusive date range for daily archives (required for
+  market-history, market-orders, fuzzwork-orders).
+- `--data-root`: mounted shared data root (default `/opt/eve-market/data`).
+- `--raw-ledger-url`: raw-file acquisition ledger PostgreSQL URL.
+- `--ducklake-catalog`: DuckLake catalog URL (PostgreSQL for mounted, SQLite for
+  local smoke tests).
+- `--ducklake-metadata-schema`: DuckLake metadata schema name (default `eve_market`).
+
+## Rerun Note
+
+Repeated `everef run-pipeline` executions for same date range are not currently a
+no-op. Even when raw files are unchanged, `--sync-raw` still checks source
+metadata and the load step still rereads cached CSVs and republishes affected
+`date` partitions into DuckLake.
+
+Possible future optimization: persist publication fingerprints for cached raw
+inputs and skip reruns whose requested date range is already published from the
+same raw-file content.
+
+## Guardrails
+
+- Mounted/shared DuckLake storage needs PostgreSQL catalog.
+- Local SQLite catalog is only for local development and smoke tests.
+- Do not put shared writable `.duckdb` files on RWX/NFS storage.
+- Container runtime uses ephemeral `/scratch` for dlt state and temp files.
+- Durable state remains DuckLake data plus PostgreSQL-backed services.

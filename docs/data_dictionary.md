@@ -2,7 +2,8 @@
 
 ## Purpose
 
-This document describes source fields and the grain of the published Parquet datasets.
+This document captures source-level field contracts and the planned DuckLake-backed
+publishing model.
 
 ## Source: ESI Market History
 
@@ -25,23 +26,53 @@ The ESI `average` field should be documented as a **volume-weighted average pric
 `experiments/esi-average-field-validation/` for the Gleaned Static sample that
 validates `average = total ISK traded / total units traded` on low-volume rows.
 
-## Typed Input Contracts
+### Raw provenance support tables
+
+Dataset-scoped provenance tables for file-backed raw datasets. One row per downloaded
+source object within the relevant dataset support table.
+
+Current support tables:
+
+- `raw_market_history_objects`
+- `raw_market_orders_objects`
+- `raw_fuzzwork_orders_objects`
+- `raw_reference_objects`
+
+Expected contract elements:
+
+- deterministic `source_ref_id` derived from `source_system`, `endpoint`,
+  and `source_url`
+- `source_url`, `sha256`, `content_length`, timestamps, and operational status
+  per object
+- `raw_market_orders`, `raw_fuzzwork_orders`, and `raw_market_history` use
+  `source_ref_id` as a foreign key for lineage instead of storing
+  row-level provenance
+- reference row tables carry payload columns only; their provenance is the
+  archive object row
+
+## Planned Raw Dataset Contracts
 
 ### `raw_market_history`
 
-One row per `(date, region_id, type_id)` in the published dataset. Each input and
-typed Parquet file represents one market date across all regions. Ingestion
-checks that each row's date equals the filename date and that `(region_id,
-type_id)` is non-null and unique in the file. It keeps the source names for
-`average`, `highest`, `lowest`, `order_count`, and `volume`.
+Durable Parquet representation of source market history records.
 
-Everef republishes a date to add missing keys, not to edit or remove existing
-rows. The publisher replaces the complete accepted date file; the row-count
-index stores the actual accepted count per date, not row-level provenance.
+Expected contract elements:
+
+- region identifier
+- type identifier
+- observation date
+- one row per `(date, region_id, type_id)`; each Everef daily source file must contain
+  only rows for its source market date
+- source fields preserved with documented semantic quirks
+- publication metadata recorded through DuckLake catalog state, contracts, and
+  supplemental manifests where useful
+- dataset class is source-date-authoritative
+- publication atomically replaces each validated source market date so source revisions
+  update changed rows and remove rows no longer present
 
 ### `raw_market_orders`
 
-Typed Parquet representation of Everef market order snapshots.
+Durable DuckLake-backed representation of market order snapshots.
 
 Expected contract elements:
 
@@ -51,12 +82,12 @@ Expected contract elements:
 - buy or sell side flags
 - price, volume, range, and location fields from the source snapshot
 - dataset class is snapshot-oriented
-- snapshot identity comes from the source timestamp; replaying the same snapshot
-  does not publish duplicate rows
+- publication behavior uses idempotent insert-missing-key semantics so replay of the
+  same snapshot does not duplicate rows
 
 ### `raw_fuzzwork_orders`
 
-Typed Parquet representation of Fuzzwork order-set snapshots archived by Everef.
+Durable DuckLake-backed representation of Fuzzwork order-set snapshots.
 
 Expected contract elements:
 
@@ -64,67 +95,19 @@ Expected contract elements:
 - snapshot timestamp
 - order row fields preserved from the source TSV snapshot
 - dataset class is snapshot-oriented
-- snapshot identity includes the order set and source timestamp; replaying that
-  snapshot does not publish duplicate rows
+- publication behavior uses idempotent insert-missing-key semantics so replay of the
+  same snapshot does not duplicate rows
 
-## Reference Data
+### Reference Tables
 
-Use the latest accepted complete extract (pointed to atomically by
-`typed/everef/reference-data/latest.json`) for ordinary dimensions: `types`,
-`regions`, `groups`, `categories`, `market_groups`, and `meta_groups`, plus
-current `published` flags. Natural keys are `type_id`, `region_id`, `group_id`,
-`category_id`, `market_group_id`, and `meta_group_id`. A backfilled older
-extract never replaces `latest.json` or current dimensions. `types.category_id`
-is nullable for 2023 archive compatibility, and unreleased Hoboleaks
-null-`type_id` `type_materials`-only stubs are filtered and logged during
-projection. Empirical validation across all 907 historical archives
-(`2023-04-29` – `2026-10-30`) is recorded in
-[`experiments/everef/reference_data_exploration.py`](../experiments/everef/reference_data_exploration.py).
+Reference tables such as item types, regions, groups, and categories are published from
+latest full extracts.
 
-### Manufacturing and publication history
+Expected contract elements:
 
-Retain the available unified Everef extracts starting **2023-04-29**. Each
-distinct extract is indexed in `typed/everef/reference-data/extracts.parquet`
-with its `archive_date`, outer `.tar.xz` `extract_hash`, `source_build_time`
-when available (`time_basis = "build_time"`), or `archive_date` fallback
-(`time_basis = "archive_date"`), completeness flag (`is_complete`), and
-canonical core hashes (`manufacturing_hash`, `type_publication_hash`,
-`group_publication_hash`). Keep fetch events in Airflow logs. Source dates
-refer to extracts, not verified in-game effective dates; missing extracts are
-not fabricated observations.
-
-#### Early 2023 archive member coverage
-
-Upstream Everef unified archives added member files incrementally during 2023
-(strictly monotonic — no tracked member ever disappeared after debuting, aside
-from a single-day `2024-06-12` empty `meta_groups.json = {}` build glitch that
-the validator rejects for `latest`). Raw acquisition and historical projection
-retain all available archives from **2023-04-29** onward without skipping
-partial early builds:
-
-| Archive dates (2023) | Observed core members present | Notable absent members |
-|---|---|---|
-| `2023-04-29` | `types.json` | No `meta.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta_groups.json`, `blueprints.json`, or `regions.json` |
-| `2023-04-30` – `2023-05-26` | `types.json`, `meta.json` (plus `dogma_attributes.json` on `05-26`) | No `groups.json`, `categories.json`, `market_groups.json`, `meta_groups.json`, `blueprints.json`, or `regions.json` |
-| `2023-05-29` – `2023-06-10` | `types.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta.json` | No `meta_groups.json`, `blueprints.json`, or `regions.json` |
-| `2023-06-11` – `2023-06-17` | Adds `meta_groups.json` | No `blueprints.json` or `regions.json` |
-| `2023-06-18` – `2023-10-01` | Adds `blueprints.json` | No `regions.json` |
-| `2023-10-02` onward | All six ordinary dimensions (`types`, `groups`, `categories`, `market_groups`, `meta_groups`, `regions`) plus `blueprints.json` and `meta.json` | Complete 7-member core set |
-
-| Typed history | Grain within one extract | Contents |
-|---|---|---|
-| Manufacturing activities | `(blueprint_type_id, activity)` | Manufacturing-only (`activity = "manufacturing"`), `max_production_limit`, `manufacturing_time`, `material_count`, `product_count`; preserves 0-material and 0-product manufacturing activities while omitting non-manufacturing-only blueprints (e.g., reaction/invention) |
-| Materials | `(blueprint_type_id, activity, material_type_id)` | Positive base `quantity` consumed per run |
-| Products | `(blueprint_type_id, activity, product_type_id)` | Positive base `quantity` produced per run |
-| Item publication status | `type_id` | Source `group_id` and non-null `published` boolean |
-| Inventory group publication status | `group_id` | Non-null `published` boolean |
-
-Keep explicit false flags distinct from a type or group absent from an extract.
-Select one full extract before joining recipes and publication flags, and keep
-blueprint type identity: more than one blueprint can connect the same input
-and output types. A static recipe does not describe an owner's individual
-blueprint copy or researched efficiency. The retained originals contain other
-activities; typed recipe history is manufacturing-only.
+- stable natural keys such as `type_id`, `region_id`, `group_id`, or `category_id`
+- latest-extract-authoritative semantics
+- publication behavior uses full-table replacement semantics per reference table
 
 #### Type and inventory-group publication findings
 
@@ -180,10 +163,13 @@ The selection window is 2022-06-01 through 2022-09-30 inclusive in The Forge:
   This is a total-activity requirement, not a requirement to trade on every day.
 - Union and deduplicate. Rank by each metric alone; cutoff ties need owner review.
 
-The original selection used a reference extract later than the market window as
-manufacturing evidence. That does not establish that its classifications or recipes
-held in 2022. The notebook retained ranks and totals as review outputs and wrote
-the two-column seed from selected IDs and manual categories.
+The selection notebook retrieves manufacturing evidence from Everef's dated online
+reference extract, pinned to 2026-09-30 (latest listed on 2026-10-01). It assumes reference classifications have not changed significantly
+apart from additions and publication-status changes. It retains ranks/totals as review
+outputs and generates the two-column seed from selected IDs and explicit manual
+category assignments. Its export cell overwrites the seed deterministically. Rebuild
+dbt after changes; historical analysis checks built membership and categories against
+the generated seed before continuing.
 The initial accepted seed has 103 types; count is an outcome, not a selection target.
 
 `int_study_panel` resolves current authoritative names without filtering selected IDs.
@@ -220,5 +206,10 @@ Contract highlights:
   `order_count > 0`, else `0`
 - published contract lives at `../datasets/contracts/curated_trade_volume.md`
 
-See [Data Lifecycle](data_lifecycle.md) for publication behavior and
-[Storage Layout](storage_layout.md) for durable files and reader assumptions.
+## Publication Contract Notes
+
+- DuckLake tables are the system of record
+- Parquet files are the physical storage format below DuckLake
+- schemas should be versioned through contracts and supplemental manifests
+- dbt and batch compute may use transient local DuckDB state, but that state is not
+  canonical storage

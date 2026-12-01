@@ -1,6 +1,5 @@
 ---
-status: superseded
-superseded_by: ADR-013
+status: accepted
 date: 2026-04-13
 tags:
   - data
@@ -12,8 +11,8 @@ amended:
 
 # ADR-007 - Parquet Datasets as the System of Record
 
-> This decision was refined by ADR-008. The current contract is
-> [ADR-013](adr-013-s3-first-parquet-publication.md).
+> Current status: refined by ADR-008. Parquet remains the physical data file format,
+> but DuckLake tables are now the canonical analytical table contract.
 
 ## Context
 
@@ -22,13 +21,13 @@ That design kept costs low, but it made persistence, publication, and concurrenc
 semantics too implicit. The project needs a clearer contract for what is durable,
 what is mutable, and what a writer is allowed to change.
 
-## Decision at the time
+## Decision
 
 This ADR originally established a Parquet dataset contract on shared storage. ADR-008
 refines that contract: **DuckLake tables backed by Parquet data files are now the
 system of record**.
 
-The refined contract was:
+The current contract is:
 
 - Shared NFS storage holds DuckLake data files, dataset manifests/contracts, Airflow
   logs, and MLflow artifacts.

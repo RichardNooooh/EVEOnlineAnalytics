@@ -22,8 +22,8 @@ in quality.
 
 ## Rationale
 
-- The pipeline uses batch processing via Airflow DAGs. See the
-  [data lifecycle](../data_lifecycle.md) for scheduled and manual sources.
+- The MVP pipeline uses batch processing via Airflow DAGs: daily ESI market history
+  pulls and hourly (or more frequent) order snapshot loads.
 - Adding a streaming layer requires additional infrastructure (broker deployment,
   consumer groups, schema management) that competes for the ~39 GB RAM budget.
 - The batch pipeline must be stable and proven before adding streaming complexity.

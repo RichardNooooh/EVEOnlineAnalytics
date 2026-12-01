@@ -13,21 +13,27 @@ This directory contains the project's Architectural Decision Records (ADRs).
 The checked-in ADRs document the major analytics-repository design choices for
 `eve-market-analytics`, including:
 
+- workload versus platform repository boundaries
 - market data source selection
 - workload tool choices and explicit exclusions
-- explicit Python ingestion replacing Airbyte
+- Python + dlt ingestion replacing Airbyte
 - custom Everef ingestion boundary and archive discovery contract
 - DuckDB as local/transient compute rather than shared durable storage
-- S3-first Parquet and paired publication of the two validated marts
+- DuckLake as the canonical analytical table format over Parquet data files
+- raw source-file ledger backend selection for local and deployed ingestion runs
+- DuckLake publication lock domains and explicit raw bootstrap
 - ML problem framing and deferred streaming scope
 
 ## Reading Order
 
 Start with the higher-impact workload records if you need project context quickly:
 
-1. [ADR-013: S3-first Parquet publication](adr-013-s3-first-parquet-publication.md)
-2. [ADR-003: Workload tool choices](adr-003-tool-choice.md)
-3. [ADR-005: Everef ingestion boundary](adr-005-everef-ingestion-boundary.md)
-4. [ADR-002: EVE Online data sources](adr-002-data-sources.md)
+1. `adr-001-split-workload-and-platform-repositories.md`
+2. `adr-004-replace-airbyte-dlt.md`
+3. `adr-005-everef-ingestion-boundary.md`
+4. `adr-008-ducklake-canonical-table-format.md`
+5. `adr-009-raw-file-ledger-backends.md`
+6. `adr-007-parquet-system-of-record.md`
+7. `adr-002-data-sources.md`
 
-ADRs 006–009 and 012 record earlier storage, acquisition, and publication decisions.
+Earlier ADRs provide the historical decision trail that led to the current contract.

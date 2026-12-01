@@ -1,36 +1,12 @@
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING
 
 import pytest
-from eve_ingest import logging_config
 from testcontainers.postgres import PostgresContainer
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-
-def _reset_eve_ingest_logging() -> None:
-    ingest_logger = logging.getLogger("eve_ingest")
-    ingest_logger.handlers.clear()
-    ingest_logger.propagate = True
-    ingest_logger.setLevel(logging.NOTSET)
-    logging_config._configured = False
-
-
-@pytest.fixture(autouse=True)
-def _isolate_eve_ingest_logging() -> Iterator[None]:
-    root_logger = logging.getLogger()
-    saved_root_handlers = list(root_logger.handlers)
-    saved_root_level = root_logger.level
-    _reset_eve_ingest_logging()
-    try:
-        yield
-    finally:
-        _reset_eve_ingest_logging()
-        root_logger.handlers[:] = saved_root_handlers
-        root_logger.setLevel(saved_root_level)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

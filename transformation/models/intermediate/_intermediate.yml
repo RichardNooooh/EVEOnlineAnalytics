@@ -6,7 +6,7 @@ models:
       Daily market history restricted to The Forge (region_id 10000002), at
       (market_date, region_id, type_id) grain. Retains all item types present in
       staged history and derives traded value from daily VWAP and unit volume.
-      Built in local scratch; not a published mart.
+      Built in local scratch rather than published to curated DuckLake.
     columns:
       - name: market_date
         data_type: date
