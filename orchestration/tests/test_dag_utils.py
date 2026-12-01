@@ -336,9 +336,7 @@ def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_input
 
     assert "sync_raw_market_orders" not in tasks_by_id
     assert "sync_raw_fuzzwork_orders" not in tasks_by_id
-    legacy_task = tasks_by_id["bootstrap_raw_ducklake"]
-    assert getattr(legacy_task, "pool", None) is None
-    assert getattr(legacy_task, "pool_slots", None) is None
+    assert "bootstrap_raw_ducklake" not in tasks_by_id
 
 
 def test_daily_market_refresh_and_publish_marts_dags_wire_pool_and_dependencies(

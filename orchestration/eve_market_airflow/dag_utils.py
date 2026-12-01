@@ -11,11 +11,10 @@ from docker.types import Mount
 from eve_market_airflow.container_logs import ContainerLogLevelRouter
 
 DATA_ROOT = "/opt/eve-market/data"
-DLT_SCRATCH_ROOT = "/scratch"
+SCRATCH_ROOT = "/scratch"
 DEFAULT_LOCAL_DATA_HOST_PATH = "/tmp/eve-market-local-data"
 DEFAULT_CANONICAL_WRITER_POOL = "canonical_market_writer"
 DEFAULT_DAILY_REFRESH_SCHEDULE = "0 14 * * *"
-POSTGRES_HOST = os.environ.get("EVE_MARKET_LOCAL_POSTGRES_HOST", "postgres")
 INGESTION_IMAGE = os.environ.get("EVE_MARKET_INGESTION_IMAGE", "eve-market-ingestion:local")
 TRANSFORMATION_IMAGE = os.environ.get("EVE_MARKET_TRANSFORMATION_IMAGE", "eve-market-transformation:local")
 VALID_STORAGE_MODES = frozenset({"s3", "local"})
@@ -63,44 +62,6 @@ def local_data_host_path() -> str:
 
 def should_force_pull() -> bool:
     return os.environ.get("EVE_MARKET_INGESTION_FORCE_PULL", "false").lower() == "true"
-
-
-def raw_ledger_url() -> str:
-    return os.environ.get(
-        "EVE_MARKET_RAW_LEDGER_URL",
-        (
-            "postgresql://raw_files:"
-            f"{os.environ.get('RAW_FILES_POSTGRES_PASSWORD', 'password')}"
-            f"@{POSTGRES_HOST}:5432/raw_files"
-        ),
-    )
-
-
-def ducklake_catalog_url() -> str:
-    return os.environ.get(
-        "EVE_MARKET_DUCKLAKE_CATALOG",
-        (
-            f"postgresql://{os.environ.get('POSTGRES_USER', 'airflow')}:"
-            f"{os.environ.get('POSTGRES_PASSWORD', 'airflow-local-only')}"
-            f"@{POSTGRES_HOST}:5432/{os.environ.get('POSTGRES_DB', 'airflow')}"
-        ),
-    )
-
-
-def ducklake_lock_wait_timeout_seconds() -> str:
-    return os.environ.get("EVE_DUCKLAKE_LOCK_WAIT_TIMEOUT_SECONDS", "60")
-
-
-def ducklake_pg_pool_max_connections() -> str:
-    return os.environ.get("EVE_DUCKLAKE_PG_POOL_MAX_CONNECTIONS", "32")
-
-
-def ducklake_pg_pool_wait_timeout_millis() -> str:
-    return os.environ.get("EVE_DUCKLAKE_PG_POOL_WAIT_TIMEOUT_MILLIS", "120000")
-
-
-def ducklake_pg_pool_acquire_mode() -> str:
-    return os.environ.get("EVE_DUCKLAKE_PG_POOL_ACQUIRE_MODE", "wait")
 
 
 def docker_network() -> str:
@@ -158,8 +119,8 @@ def parquet_transform_command_args() -> list[str]:
 
 def parquet_ingestion_environment() -> dict[str, str]:
     env = {
-        "HOME": f"{DLT_SCRATCH_ROOT}/home",
-        "TMPDIR": f"{DLT_SCRATCH_ROOT}/tmp",
+        "HOME": f"{SCRATCH_ROOT}/home",
+        "TMPDIR": f"{SCRATCH_ROOT}/tmp",
         "INGEST_LOG_LEVEL": os.environ.get("INGEST_LOG_LEVEL", "DEBUG"),
     }
     if storage_mode() == "s3":
@@ -407,107 +368,6 @@ def build_parquet_reference_backfill_dag(
     return _backfill_references()
 
 
-def shared_ingestion_command_args() -> list[str]:
-    return [
-        "--data-root",
-        DATA_ROOT,
-        "--raw-ledger-url",
-        raw_ledger_url(),
-        "--ducklake-catalog",
-        ducklake_catalog_url(),
-        "--ducklake-metadata-schema",
-        "eve_market",
-        "--ducklake-pg-pool-max-connections",
-        ducklake_pg_pool_max_connections(),
-        "--ducklake-pg-pool-wait-timeout-millis",
-        ducklake_pg_pool_wait_timeout_millis(),
-        "--ducklake-pg-pool-acquire-mode",
-        ducklake_pg_pool_acquire_mode(),
-    ]
-
-
-def build_ingestion_task(*, task_id: str, command: list[str]) -> DockerOperator:
-    return SeverityAwareDockerOperator(
-        task_id=task_id,
-        image=INGESTION_IMAGE,
-        command=command,
-        docker_url="unix://var/run/docker.sock",
-        network_mode="eve-market-airflow-local",
-        environment={
-            "HOME": f"{DLT_SCRATCH_ROOT}/home",
-            "TMPDIR": f"{DLT_SCRATCH_ROOT}/tmp",
-            "INGEST_LOG_LEVEL": os.environ.get("INGEST_LOG_LEVEL", "DEBUG"),
-            "EVE_DLT_STATE_DIR": f"{DLT_SCRATCH_ROOT}/dlt",
-            "DLT_DATA_DIR": f"{DLT_SCRATCH_ROOT}/dlt",
-            "DLT_LOCAL_DIR": f"{DLT_SCRATCH_ROOT}/local",
-            "EVE_DUCKLAKE_LOCK_WAIT_TIMEOUT_SECONDS": ducklake_lock_wait_timeout_seconds(),
-            "EVE_DUCKLAKE_PG_POOL_MAX_CONNECTIONS": ducklake_pg_pool_max_connections(),
-            "EVE_DUCKLAKE_PG_POOL_WAIT_TIMEOUT_MILLIS": ducklake_pg_pool_wait_timeout_millis(),
-            "EVE_DUCKLAKE_PG_POOL_ACQUIRE_MODE": ducklake_pg_pool_acquire_mode(),
-        },
-        mount_tmp_dir=False,
-        mounts=[
-            Mount(
-                source=local_data_host_path(),
-                target=DATA_ROOT,
-                type="bind",
-            )
-        ],
-        force_pull=should_force_pull(),
-        auto_remove="success",
-        retries=0,
-        retry_delay=timedelta(minutes=5),
-        execution_timeout=timedelta(hours=2),
-    )
-
-
-def build_backfill_dag(
-    *,
-    dag_id: str,
-    command_name: str,
-    tags: list[str],
-    has_date_range: bool = True,
-):
-    command = ["everef", command_name]
-    if has_date_range:
-        command.extend(
-            [
-                "--start-date",
-                "{{ params.start_date }}",
-                "--end-date",
-                "{{ params.end_date }}",
-            ]
-        )
-    command.extend(shared_ingestion_command_args())
-
-    task_id = f"sync_raw_{command_name.replace('-', '_')}"
-
-    params = (
-        {
-            "start_date": Param("2026-01-01", type="string"),
-            "end_date": Param("2026-01-01", type="string"),
-        }
-        if has_date_range
-        else None
-    )
-
-    @dag(
-        dag_id=dag_id,
-        schedule=None,
-        start_date=datetime(2026, 1, 1),
-        catchup=False,
-        # Scheduler-level serialization reduces accidental overlap, but the writer-side
-        # PostgreSQL advisory lock domains remain the concurrency source of truth.
-        max_active_runs=1,
-        tags=tags,
-        params=params,
-    )
-    def _backfill():
-        build_ingestion_task(task_id=task_id, command=command)
-
-    return _backfill()
-
-
 def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
     params = {
         "start_date": Param("2026-01-01", type="string"),
@@ -519,18 +379,12 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
         schedule=None,
         start_date=datetime(2026, 1, 1),
         catchup=False,
-        # Scheduler-level serialization reduces accidental overlap, but the writer-side
-        # PostgreSQL advisory lock domains remain the concurrency source of truth.
         max_active_runs=1,
         tags=tags,
         params=params,
     )
     def _bootstrap_backfill():
-        bootstrap_raw = build_ingestion_task(
-            task_id="bootstrap_raw_ducklake",
-            command=["ducklake", "bootstrap", "raw", *shared_ingestion_command_args()],
-        )
-        market_history = build_parquet_ingestion_task(
+        build_parquet_ingestion_task(
             task_id="sync_raw_market_history",
             command=[
                 "everef",
@@ -544,13 +398,11 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
             pool=canonical_writer_pool(),
             pool_slots=1,
         )
-        references = build_parquet_ingestion_task(
+        build_parquet_ingestion_task(
             task_id="sync_raw_references",
             command=["everef", "references", *parquet_ingestion_command_args()],
             pool=canonical_writer_pool(),
             pool_slots=1,
         )
-
-        bootstrap_raw >> [market_history, references]
 
     return _bootstrap_backfill()
