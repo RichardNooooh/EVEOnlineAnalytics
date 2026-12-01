@@ -13,10 +13,16 @@ daily selection.
 | [`curated_daily_prices`](../datasets/contracts/curated_daily_prices.md) | `mart_curated_daily_prices` |
 | [`curated_trade_volume`](../datasets/contracts/curated_trade_volume.md) | `mart_curated_trade_volume` |
 
-The daily build reads typed market Parquet, not the original compressed CSVs.
-Intermediate relations and dbt tests run on scratch. The publication job
-writes both marts as Parquet after tests pass, then updates `latest` once.
-See the [Compose runbook](../infra/local/README.md) for the cutover check.
+The daily build (`eve-transform publish-marts`) stages accepted typed market
+Parquet once into job-local scratch (requiring no compressed originals,
+reference history, order snapshots, or analytical catalog), runs one `dbt build
+--target parquet --select +mart_curated_daily_prices +mart_curated_trade_volume`,
+verifies both exported `zstd` Parquet outputs in DuckDB, uploads them under
+`curated/market-marts/builds/{build_id}/`, and atomically updates
+`curated/market-marts/latest.json` last. Unreferenced builds older than
+`--prune-older-than-hours` (default `24`) are pruned afterward without
+disrupting active readers. See the [Compose runbook](../infra/local/README.md)
+for the cutover check.
 
 ## Inspect Published Parquet
 

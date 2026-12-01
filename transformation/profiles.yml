@@ -7,6 +7,12 @@ eve_market_transform:
       schema: main
       threads: 2
 
+    parquet:
+      type: duckdb
+      path: "{{ env_var('DBT_DUCKDB_PATH', '/tmp/eve_market_transform_parquet.duckdb') }}"
+      schema: main
+      threads: "{{ env_var('DBT_THREADS', '4') | int }}"
+
     dev:
       type: duckdb
       path: "{{ env_var('DBT_DUCKDB_PATH', '/tmp/eve_market_transform.duckdb') }}"

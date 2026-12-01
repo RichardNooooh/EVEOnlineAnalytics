@@ -33,12 +33,17 @@ task dependencies.
 
 ## Run Scope
 
-- Daily: refresh market history and references, then build and test both marts.
-- Manual: backfill market history (`backfill_market_history`), sync the newest
-  dated reference archive (`sync_references`), and backfill reference history
-  (`backfill_references`) inside `canonical_market_writer`. Keep Everef and
-  Fuzzwork order ingestion (`backfill_market_orders`, `backfill_fuzzwork_orders`)
-  separately runnable, unscheduled, and outside `canonical_market_writer`.
+- Daily (`daily_market_refresh`, default `0 14 * * *` UTC): run
+  `refresh_market_history` (`pool_slots=1`, `retries=2`) and
+  `sync_current_references` (`pool_slots=1`, `retries=2`) in parallel, then run
+  `publish_market_marts` (`pool_slots=2`) only when both succeed.
+- Manual: publish marts on demand (`publish_market_marts`, `pool_slots=2`),
+  backfill market history (`backfill_market_history`, `pool_slots=1`), sync the
+  newest dated reference archive (`sync_references`, `pool_slots=1`), and
+  backfill reference history (`backfill_references`, `pool_slots=1`) inside
+  `canonical_market_writer`. Keep Everef and Fuzzwork order ingestion
+  (`backfill_market_orders`, `backfill_fuzzwork_orders`) separately runnable,
+  unscheduled, and outside `canonical_market_writer`.
 
 ## Deployment Notes
 

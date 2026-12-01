@@ -139,6 +139,33 @@ sudo docker rmi "${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}" 2>/d
 sudo docker build --pull --no-cache -f ingestion/Dockerfile -t "${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}" ingestion
 '''
 
+[tasks."transformation:image"]
+description = "Build the local transformation image"
+env = { _.file = "infra/local/.env" }
+raw = true
+run = '''
+sudo docker rmi "${EVE_MARKET_TRANSFORMATION_IMAGE:-eve-market-transformation:local}" 2>/dev/null || true
+sudo docker build --pull --no-cache -f transformation/Dockerfile -t "${EVE_MARKET_TRANSFORMATION_IMAGE:-eve-market-transformation:local}" transformation
+'''
+
+[tasks."transformation:test-integration"]
+description = "Run transformation pytest integration suite with Docker group access"
+raw = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+repo_root=$(git rev-parse --show-toplevel) || {
+  printf '%s\n' "Unable to locate the repository root." >&2
+  exit 1
+}
+uv --directory "$repo_root/transformation" sync --group dev --frozen >/dev/null
+cd "$repo_root/transformation"
+if [ "$#" -eq 0 ]; then
+  set -- pytests/integration
+fi
+exec sudo runuser -u "$(id -un)" -g docker -- "$repo_root/transformation/.venv/bin/python" -m pytest --run-integration "$@"
+'''
+
 [tasks."ingestion:test-integration"]
 description = "Run ingestion pytest integration suite with Docker group access"
 raw = true

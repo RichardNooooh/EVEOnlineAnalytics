@@ -14,7 +14,7 @@ S3 failure.
 | Typed order inputs | Parquet for each manually ingested snapshot | Separate Everef and Fuzzwork datasets; replay does not append duplicates |
 | Market refresh state | JSON map from market date to accepted row count (`state/everef/market-history/accepted-counts.json`) | Replace after successful file publication; not an acquisition ledger |
 | Reference archive index | JSON map from archive date to content hash, ETag, size, source build time / time basis, and members (`state/everef/reference-data/archives.json`) | Update only after the verified `.tar.xz` original is durably stored; enables ETag skip checks and resumable backfills without a daily fetch ledger |
-| Curated outputs | Compact Parquet for the two marts | Publish both through a single `latest` manifest |
+| Curated outputs | Compact `zstd` Parquet for both market marts (`curated/market-marts/builds/{build_id}/curated_{daily_prices,trade_volume}.parquet`) | Publish both atomically through `curated/market-marts/latest.json`; prune unreferenced builds older than the configured grace window (default 24h) |
 
 Paths or extract metadata can carry the reference content hash. Do not repeat
 download URLs, hashes, or fetch timestamps on each analytical row.

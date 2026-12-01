@@ -28,13 +28,26 @@ def _load_dag_utils(monkeypatch: pytest.MonkeyPatch) -> Any:
 
         class _StubDockerOperator:
             def __init__(self, **kwargs: Any) -> None:
+                self.upstream_tasks: list[Any] = []
                 for k, v in kwargs.items():
                     setattr(self, k, v)
                 if active_task_sink:
                     active_task_sink[-1].append(self)
 
             def __rshift__(self, other: Any) -> Any:
+                if isinstance(other, list):
+                    for task in other:
+                        task.upstream_tasks.append(self)
+                else:
+                    other.upstream_tasks.append(self)
                 return other
+
+            def __rrshift__(self, other: Any) -> Any:
+                if isinstance(other, list):
+                    self.upstream_tasks.extend(other)
+                else:
+                    self.upstream_tasks.append(other)
+                return self
 
         class _StubParam:
             def __init__(self, default: Any, **kwargs: Any) -> None:
@@ -331,3 +344,91 @@ def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_input
         legacy_task = tasks_by_id[legacy_task_id]
         assert getattr(legacy_task, "pool", None) is None
         assert getattr(legacy_task, "pool_slots", None) is None
+
+
+def test_daily_market_refresh_and_publish_marts_dags_wire_pool_and_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EVE_MARKET_STORAGE_MODE", "s3")
+    monkeypatch.setenv("EVE_MARKET_S3_BUCKET", "eve-market-prod")
+    monkeypatch.setenv("EVE_MARKET_S3_PREFIX", "canonical")
+    monkeypatch.setenv("EVE_MARKET_S3_REGION", "us-east-1")
+    monkeypatch.delenv("EVE_MARKET_S3_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_EVEREF_BASE_URL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_WRITER_POOL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_DAILY_SCHEDULE", raising=False)
+
+    module = _load_dag_module(monkeypatch, "daily_refresh_dag.py")
+
+    daily = module.daily_market_refresh
+    assert daily["dag_kwargs"]["dag_id"] == "daily_market_refresh"
+    assert daily["dag_kwargs"]["schedule"] == "0 14 * * *"
+    assert daily["dag_kwargs"]["catchup"] is False
+    assert daily["dag_kwargs"]["max_active_runs"] == 1
+
+    tasks = {task.task_id: task for task in daily["tasks"]}
+    assert sorted(tasks.keys()) == [
+        "publish_market_marts",
+        "refresh_market_history",
+        "sync_current_references",
+    ]
+
+    mh = tasks["refresh_market_history"]
+    ref = tasks["sync_current_references"]
+    marts = tasks["publish_market_marts"]
+
+    assert mh.pool == "canonical_market_writer"
+    assert mh.pool_slots == 1
+    assert mh.retries == 2
+    assert mh.command == [
+        "everef",
+        "market-history",
+        "--s3-bucket",
+        "eve-market-prod",
+        "--s3-prefix",
+        "canonical",
+        "--s3-region",
+        "us-east-1",
+    ]
+
+    assert ref.pool == "canonical_market_writer"
+    assert ref.pool_slots == 1
+    assert ref.retries == 2
+    assert ref.command == [
+        "everef",
+        "references",
+        "--s3-bucket",
+        "eve-market-prod",
+        "--s3-prefix",
+        "canonical",
+        "--s3-region",
+        "us-east-1",
+    ]
+    assert "--history" not in ref.command
+
+    assert marts.pool == "canonical_market_writer"
+    assert marts.pool_slots == 2
+    assert marts.retries == 0
+    assert marts.image == "eve-market-transformation:local"
+    assert marts.command == [
+        "publish-marts",
+        "--s3-bucket",
+        "eve-market-prod",
+        "--s3-prefix",
+        "canonical",
+        "--s3-region",
+        "us-east-1",
+    ]
+    assert sorted(t.task_id for t in marts.upstream_tasks) == [
+        "refresh_market_history",
+        "sync_current_references",
+    ]
+
+    # Standalone manual mart publish DAG also acquires pool_slots=2 on canonical_market_writer
+    manual_marts = module.publish_market_marts
+    assert manual_marts["dag_kwargs"]["dag_id"] == "publish_market_marts"
+    assert manual_marts["dag_kwargs"]["schedule"] is None
+    manual_task = manual_marts["task"]
+    assert manual_task.pool == "canonical_market_writer"
+    assert manual_task.pool_slots == 2
+    assert manual_task.command == marts.command
