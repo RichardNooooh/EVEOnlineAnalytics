@@ -31,7 +31,6 @@ x-airflow-common: &airflow-common
     POSTGRES_DB: ${POSTGRES_DB:-airflow}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in infra/local/.env}
     POSTGRES_USER: ${POSTGRES_USER:-airflow}
-    RAW_FILES_POSTGRES_PASSWORD: ${RAW_FILES_POSTGRES_PASSWORD:?Set RAW_FILES_POSTGRES_PASSWORD in infra/local/.env}
     INGESTION_APP_GID: ${INGESTION_APP_GID:-10001}
     INGESTION_APP_UID: ${INGESTION_APP_UID:-10001}
     PYTHONPATH: /opt/eve-market/ingestion:/opt/airflow/dags
@@ -60,7 +59,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-airflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in infra/local/.env}
       POSTGRES_USER: ${POSTGRES_USER:-airflow}
-      RAW_FILES_POSTGRES_PASSWORD: ${RAW_FILES_POSTGRES_PASSWORD:?Set RAW_FILES_POSTGRES_PASSWORD in infra/local/.env}
     ports:
       - "${POSTGRES_HOST_BIND:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
     healthcheck:
@@ -69,7 +67,6 @@ services:
       timeout: 5s
       retries: 5
     volumes:
-      - ./postgres-init:/docker-entrypoint-initdb.d:ro
       - postgres-data:/var/lib/postgresql/data
     networks:
       - local_jobs

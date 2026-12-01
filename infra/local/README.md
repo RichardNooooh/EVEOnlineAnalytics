@@ -37,14 +37,30 @@ During startup, `airflow-init` idempotently provisions a 2-slot writer pool
    (`typed/everef/market-history/{YYYY-MM-DD}.parquet`), and
    `state/everef/market-history/accepted-counts.json` for the available dates
    without requiring manually uploaded archives.
-3. Trigger `publish_market_marts` (or run
-   `uv --directory transformation run eve-transform publish-marts --local --data-root .local/data`)
+3. Trigger `publish_market_marts` (or run `mise run transform:build`, which
+   wraps `uv --directory transformation run eve-transform publish-marts --local --data-root .local/data`)
    over that local data. Both marts and their dependency tests must pass before
    the job updates `curated/market-marts/latest.json`.
 4. Open the two Parquet outputs referenced by `curated/market-marts/latest.json`
-   with standalone DuckDB, without an Airflow connection. Verify the expected
-   date coverage and that the `(market_date, region_id, type_id)` key sets match
-   in both directions.
+   with standalone DuckDB (`mise run duckdb:connect`, without an Airflow
+   connection). Verify the expected date coverage and that the
+   `(market_date, region_id, type_id)` key sets match in both directions:
+   ```sql
+   SELECT MIN(market_date), MAX(market_date), COUNT(DISTINCT market_date), COUNT(*)
+   FROM curated_daily_prices;
+
+   SELECT COUNT(*) AS prices_not_in_volume FROM (
+     SELECT market_date, region_id, type_id FROM curated_daily_prices
+     EXCEPT
+     SELECT market_date, region_id, type_id FROM curated_trade_volume
+   );
+
+   SELECT COUNT(*) AS volume_not_in_prices FROM (
+     SELECT market_date, region_id, type_id FROM curated_trade_volume
+     EXCEPT
+     SELECT market_date, region_id, type_id FROM curated_daily_prices
+   );
+   ```
 5. For scheduled daily refreshes, enable `daily_market_refresh` (default
    `0 14 * * *` UTC via `EVE_MARKET_DAILY_SCHEDULE`), which runs
    `refresh_market_history` (`pool_slots=1`) and `sync_current_references`

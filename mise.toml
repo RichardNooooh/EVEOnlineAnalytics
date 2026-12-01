@@ -22,32 +22,14 @@ REQUEST_TIMEOUT = "120"
 WEBSOCKETS_MAX_BODY_SIZE = "536870912" # 512 MiB
 
 [tasks."duckdb:connect"]
-description = "Open an in-memory DuckDB shell with local DuckLake publications attached read-only"
-env = { _.file = "infra/local/.env" }
+description = "Open an in-memory DuckDB shell with read-only views over local Parquet inputs and latest marts"
 raw = true
 run = '''
 repo_root=$(git rev-parse --show-toplevel) || {
   printf '%s\n' "Unable to locate the repository root." >&2
   exit 1
 }
-
-postgres_db=${POSTGRES_DB:-airflow}
-postgres_user=${POSTGRES_USER:-airflow}
-postgres_host=${DBT_POSTGRES_HOST:-127.0.0.1}
-postgres_port=${POSTGRES_HOST_PORT:-5432}
-
-if [ -z "${POSTGRES_PASSWORD:-}" ]; then
-  printf '%s\n' "POSTGRES_PASSWORD must be set in infra/local/.env." >&2
-  exit 1
-fi
-postgres_password=$POSTGRES_PASSWORD
-
-case "$postgres_port" in
-  ''|*[!0-9]*)
-    printf '%s\n' "POSTGRES_HOST_PORT must be a numeric port." >&2
-    exit 1
-    ;;
-esac
+data_root="${EVE_MARKET_DATA_ROOT:-$repo_root/.local/data}"
 
 sql_escape() {
   printf '%s' "$1" | sed "s/'/''/g"
@@ -64,14 +46,53 @@ trap 'rm -f "$init_file"' EXIT HUP INT TERM
     done <"${HOME}/.duckdbrc"
     printf '%s\n' ';'
   fi
-  printf '%s\n' 'install postgres;' 'load postgres;' 'install ducklake;' 'load ducklake;'
-  printf "create secret ducklake_catalog (type postgres, host '%s', port %s, database '%s', user '%s', password '%s');\n" \
-    "$(sql_escape "$postgres_host")" "$postgres_port" "$(sql_escape "$postgres_db")" \
-    "$(sql_escape "$postgres_user")" "$(sql_escape "$postgres_password")"
-  printf "attach 'ducklake:postgres:' as raw_lake (data_path '%s', metadata_schema 'eve_market', override_data_path true, meta_secret ducklake_catalog, read_only);\n" \
-    "$(sql_escape "$repo_root/.local/data/datasets/ducklake/raw")"
-  printf "attach 'ducklake:postgres:' as curated_lake (data_path '%s', metadata_schema 'eve_market', override_data_path true, meta_secret ducklake_catalog, read_only);\n" \
-    "$(sql_escape "$repo_root/.local/data/datasets/ducklake")"
+
+  loaded=""
+  marts_manifest="$data_root/curated/market-marts/latest.json"
+  if [ -r "$marts_manifest" ]; then
+    prices_rel=$(jq -r '.marts.curated_daily_prices // empty' "$marts_manifest")
+    volume_rel=$(jq -r '.marts.curated_trade_volume // empty' "$marts_manifest")
+    if [ -n "$prices_rel" ] && [ -r "$data_root/$prices_rel" ]; then
+      printf "create or replace view curated_daily_prices as select * from read_parquet('%s');\n" \
+        "$(sql_escape "$data_root/$prices_rel")"
+      loaded="${loaded} curated_daily_prices"
+    fi
+    if [ -n "$volume_rel" ] && [ -r "$data_root/$volume_rel" ]; then
+      printf "create or replace view curated_trade_volume as select * from read_parquet('%s');\n" \
+        "$(sql_escape "$data_root/$volume_rel")"
+      loaded="${loaded} curated_trade_volume"
+    fi
+  fi
+
+  if ls "$data_root/typed/everef/market-history/"*.parquet >/dev/null 2>&1; then
+    printf "create or replace view raw_market_history as select * from read_parquet('%s');\n" \
+      "$(sql_escape "$data_root/typed/everef/market-history/*.parquet")"
+    loaded="${loaded} raw_market_history"
+  fi
+
+  ref_manifest="$data_root/typed/everef/reference-data/latest.json"
+  if [ -r "$ref_manifest" ]; then
+    for dim in types regions groups categories market_groups meta_groups; do
+      dim_rel=$(jq -r ".dimensions.${dim} // empty" "$ref_manifest")
+      if [ -n "$dim_rel" ] && [ -r "$data_root/$dim_rel" ]; then
+        printf "create or replace view ref_%s as select * from read_parquet('%s');\n" \
+          "$dim" "$(sql_escape "$data_root/$dim_rel")"
+        loaded="${loaded} ref_${dim}"
+      fi
+    done
+  fi
+
+  if [ -r "$data_root/typed/everef/reference-data/extracts.parquet" ]; then
+    printf "create or replace view ref_extracts as select * from read_parquet('%s');\n" \
+      "$(sql_escape "$data_root/typed/everef/reference-data/extracts.parquet")"
+    loaded="${loaded} ref_extracts"
+  fi
+
+  if [ -n "$loaded" ]; then
+    printf '%s\n' "Loaded read-only views from ${data_root}:${loaded}" >&2
+  else
+    printf '%s\n' "No published Parquet files found under ${data_root}; opened empty :memory: DuckDB." >&2
+  fi
 } >"$init_file"
 
 duckdb -bail -init "$init_file" :memory:
@@ -98,37 +119,6 @@ exec "${HOME}/.config/mise/jupyter-mcp/launch-lab" \
 description = "Edit a marimo notebook in the experiments environment"
 raw = true
 run = 'uv run --project experiments marimo edit --no-token --watch'
-
-[tasks."duckdb:cleanup"]
-description = "Preview and optionally remove untracked dbt scratch and curated relations"
-env = { _.file = ["infra/local/.env", "infra/local/versions.txt"] }
-raw = true
-run = '''
-set -e
-repo_root=$(git rev-parse --show-toplevel) || {
-  printf '%s\n' "Unable to locate the repository root." >&2
-  exit 1
-}
-mkdir -p "$repo_root/.local/data" "$repo_root/.local/logs"
-sudo -v
-lock_file="$repo_root/.local/curated-writer.lock"
-exec 9>"$lock_file" || exit 1
-flock -x 9 || exit 1
-sudo docker compose --env-file infra/local/.env --env-file infra/local/versions.txt -f infra/local/compose.yml run --rm --user 0:0 --entrypoint /bin/sh airflow-cli -lc "mkdir -p /opt/eve-market/data/datasets/ducklake/curated && chmod -R a+rwX /opt/eve-market/data"
-cd transformation
-. ./dbt-airflow-local.env.example.sh
-
-uv run dbt run-operation cleanup_untracked_relations --profiles-dir . --args '{apply: false, max_drop_count: 20}'
-
-printf '%s' "Apply this cleanup? Type apply to continue: "
-IFS= read -r confirmation || confirmation=
-if [ "$confirmation" != "apply" ]; then
-  printf '%s\n' "Cleanup cancelled."
-  exit 0
-fi
-
-uv run dbt run-operation cleanup_untracked_relations --profiles-dir . --args '{apply: true, curated_writer_lock_held: true, max_drop_count: 20}'
-'''
 
 [tasks."ingestion:image"]
 description = "Build the local ingestion image"
@@ -210,8 +200,7 @@ rm -rf .local/data .local/logs
 '''
 
 [tasks."transform:build"]
-description = "Prepare local data permissions and build dbt models"
-env = { _.file = ["infra/local/.env", "infra/local/versions.txt"] }
+description = "Build and publish curated market marts locally via eve-transform"
 raw = true
 run = '''
 set -e
@@ -219,15 +208,8 @@ repo_root=$(git rev-parse --show-toplevel) || {
   printf '%s\n' "Unable to locate the repository root." >&2
   exit 1
 }
-mkdir -p "$repo_root/.local/data" "$repo_root/.local/logs"
-sudo -v
-lock_file="$repo_root/.local/curated-writer.lock"
-exec 9>"$lock_file" || exit 1
-flock -x 9 || exit 1
-sudo docker compose --env-file infra/local/.env --env-file infra/local/versions.txt -f infra/local/compose.yml run --rm --user 0:0 --entrypoint /bin/sh airflow-cli -lc "mkdir -p /opt/eve-market/data/datasets/ducklake/curated && chmod -R a+rwX /opt/eve-market/data"
-cd transformation
-. ./dbt-airflow-local.env.example.sh
-uv run dbt build --profiles-dir .
+data_root="${EVE_MARKET_DATA_ROOT:-$repo_root/.local/data}"
+uv --directory "$repo_root/transformation" run eve-transform publish-marts --local --data-root "$data_root"
 '''
 
 [tasks."bi:up"]
