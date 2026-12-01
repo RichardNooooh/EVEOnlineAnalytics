@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from eve_ingest.sources.everef.market_history import build_storage_backend
 from eve_ingest.sources.everef.market_orders import OrderSnapshotSummary
 from eve_ingest.sources.everef.order_snapshots_client import (
     EverefOrderSnapshotsClient,
@@ -20,6 +19,7 @@ from eve_ingest.sources.everef.order_snapshots_validation import (
 )
 from eve_ingest.storage import (
     StorageBackend,
+    build_storage_backend,
     fuzzwork_orders_original_key,
     fuzzwork_orders_typed_key,
 )
@@ -110,7 +110,7 @@ def acquire_fuzzwork_order_snapshots(
     download_workers: int = 4,
     scratch_root: Path | None = None,
 ) -> OrderSnapshotSummary:
-    """Acquire archived Fuzzwork order-set snapshots and publish typed Parquet without DuckLake."""
+    """Acquire archived Fuzzwork order-set snapshots and publish typed Parquet."""
     if start_date > end_date:
         raise ValueError("start_date must be on or before end_date")
     if download_workers < 1:

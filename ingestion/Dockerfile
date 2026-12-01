@@ -31,15 +31,11 @@ COPY eve_ingest ./eve_ingest
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-default-groups --no-editable \
-    && mkdir -p /app/.dlt /opt/eve-market/data /scratch/dlt /scratch/local /scratch/home /scratch/tmp \
+    && mkdir -p /opt/eve-market/data /scratch/home /scratch/tmp \
     && chown -R app:app /app /opt/eve-market/data /scratch
 
 ENV HOME=/scratch/home \
-    TMPDIR=/scratch/tmp \
-    DLT_PROJECT_DIR=/app \
-    DLT_DATA_DIR=/scratch/dlt \
-    DLT_LOCAL_DIR=/scratch/local \
-    EVE_DLT_STATE_DIR=/scratch/dlt
+    TMPDIR=/scratch/tmp
 
 USER app
 
