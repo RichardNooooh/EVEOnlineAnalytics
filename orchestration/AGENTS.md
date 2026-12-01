@@ -41,9 +41,8 @@ task dependencies.
   backfill market history (`backfill_market_history`, `pool_slots=1`), sync the
   newest dated reference archive (`sync_references`, `pool_slots=1`), and
   backfill reference history (`backfill_references`, `pool_slots=1`) inside
-  `canonical_market_writer`. Keep Everef and Fuzzwork order ingestion
-  (`backfill_market_orders`, `backfill_fuzzwork_orders`) separately runnable,
-  unscheduled, and outside `canonical_market_writer`.
+  `canonical_market_writer`. Everef and Fuzzwork order snapshots are manual
+  CLI-only capabilities and are not exposed as Airflow DAGs.
 
 ## Deployment Notes
 

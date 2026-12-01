@@ -530,18 +530,6 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
             task_id="bootstrap_raw_ducklake",
             command=["ducklake", "bootstrap", "raw", *shared_ingestion_command_args()],
         )
-        market_orders = build_ingestion_task(
-            task_id="sync_raw_market_orders",
-            command=[
-                "everef",
-                "market-orders",
-                "--start-date",
-                "{{ params.start_date }}",
-                "--end-date",
-                "{{ params.end_date }}",
-                *shared_ingestion_command_args(),
-            ],
-        )
         market_history = build_parquet_ingestion_task(
             task_id="sync_raw_market_history",
             command=[
@@ -556,18 +544,6 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
             pool=canonical_writer_pool(),
             pool_slots=1,
         )
-        fuzzwork_orders = build_ingestion_task(
-            task_id="sync_raw_fuzzwork_orders",
-            command=[
-                "everef",
-                "fuzzwork-orders",
-                "--start-date",
-                "{{ params.start_date }}",
-                "--end-date",
-                "{{ params.end_date }}",
-                *shared_ingestion_command_args(),
-            ],
-        )
         references = build_parquet_ingestion_task(
             task_id="sync_raw_references",
             command=["everef", "references", *parquet_ingestion_command_args()],
@@ -575,6 +551,6 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
             pool_slots=1,
         )
 
-        bootstrap_raw >> [market_orders, market_history, fuzzwork_orders, references]
+        bootstrap_raw >> [market_history, references]
 
     return _bootstrap_backfill()

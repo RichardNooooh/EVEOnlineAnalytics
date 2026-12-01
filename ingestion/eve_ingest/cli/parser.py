@@ -2,8 +2,8 @@ import argparse
 
 from eve_ingest.cli.config_builders import (
     build_ducklake_bootstrap_config,
-    build_everef_config,
     build_everef_market_history_config,
+    build_everef_order_snapshots_config,
     build_everef_references_config,
 )
 from eve_ingest.logging_config import log_cli_run_start
@@ -120,31 +120,43 @@ def build_parser() -> argparse.ArgumentParser:
 
     everef_market_orders_parser = everef_subparsers.add_parser(
         "market-orders",
-        help="Ingest market order archives.",
+        help="Manually ingest Everef v3 market order snapshot archives to Parquet.",
         parents=[
             shared_parents["date_range"],
-            shared_parents["runtime"],
-            shared_parents["ducklake"],
+            shared_parents["parquet_storage"],
+            shared_parents["everef_http"],
         ],
+    )
+    everef_market_orders_parser.add_argument(
+        "--download-workers",
+        default=4,
+        type=int,
+        help="Maximum concurrent order snapshot downloads.",
     )
     everef_market_orders_parser.set_defaults(
         handler=_run_pipeline,
-        config_builder=build_everef_config,
+        config_builder=build_everef_order_snapshots_config,
         pipeline_module="eve_ingest.sources.everef.market_orders",
     )
 
     everef_fuzzwork_orders_parser = everef_subparsers.add_parser(
         "fuzzwork-orders",
-        help="Ingest Fuzzwork market order archives.",
+        help="Manually ingest archived Fuzzwork order-set snapshots to Parquet.",
         parents=[
             shared_parents["date_range"],
-            shared_parents["runtime"],
-            shared_parents["ducklake"],
+            shared_parents["parquet_storage"],
+            shared_parents["everef_http"],
         ],
+    )
+    everef_fuzzwork_orders_parser.add_argument(
+        "--download-workers",
+        default=4,
+        type=int,
+        help="Maximum concurrent order-set snapshot downloads.",
     )
     everef_fuzzwork_orders_parser.set_defaults(
         handler=_run_pipeline,
-        config_builder=build_everef_config,
+        config_builder=build_everef_order_snapshots_config,
         pipeline_module="eve_ingest.sources.everef.fuzzwork_orders",
     )
 

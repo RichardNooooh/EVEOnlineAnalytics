@@ -26,6 +26,7 @@ from eve_ingest.publication.runner import run_dataset_pipeline
 from eve_ingest.publication.service import PublicationService
 from eve_ingest.publication.source_prep import SourcePreparationContext
 from eve_ingest.publication.specs import (
+    AppendSnapshotRows,
     DatasetPublisherSpec,
     ReplaceAuthoritativePartition,
     ReplaceReferenceTables,
@@ -34,9 +35,25 @@ from eve_ingest.publication.specs import (
 )
 from eve_ingest.raw_objects import AcquiredRawObject, RawObjectRequest, UpdateMode
 from eve_ingest.raw_objects.ledger.models import CurrentRawObjectState, PublicationContext
-from eve_ingest.sources.everef.fuzzwork_orders import PUBLISHER_SPEC as FUZZWORK_ORDERS_SPEC
-from eve_ingest.sources.everef.market_orders import PUBLISHER_SPEC as MARKET_ORDERS_SPEC
 from tests.sources.everef.conftest import make_cache_result, make_everef_pipeline_config
+
+MARKET_ORDERS_SPEC = DatasetPublisherSpec(
+    dataset_name="market-orders",
+    update_mode=UpdateMode.SNAPSHOT,
+    data_tables=(RawDuckLakeTable.MARKET_ORDERS,),
+    provenance_tables=(RawDuckLakeProvenanceTable.MARKET_ORDERS_OBJECTS,),
+    write_policy=AppendSnapshotRows(),
+    publication_scope=SourceDateScope("market_orders"),
+)
+
+FUZZWORK_ORDERS_SPEC = DatasetPublisherSpec(
+    dataset_name="fuzzwork-orders",
+    update_mode=UpdateMode.SNAPSHOT,
+    data_tables=(RawDuckLakeTable.FUZZWORK_ORDERS,),
+    provenance_tables=(RawDuckLakeProvenanceTable.FUZZWORK_ORDERS_OBJECTS,),
+    write_policy=AppendSnapshotRows(),
+    publication_scope=SourceDateScope("fuzzwork_orders"),
+)
 
 REFERENCES_SPEC = DatasetPublisherSpec(
     dataset_name="reference-data",

@@ -14,8 +14,12 @@ from eve_ingest.storage import (
     REFERENCE_LATEST_MANIFEST_KEY,
     LocalFilesystemStorage,
     S3Storage,
+    fuzzwork_orders_original_key,
+    fuzzwork_orders_typed_key,
     market_history_original_key,
     market_history_typed_key,
+    market_orders_original_key,
+    market_orders_typed_key,
     normalize_storage_key,
     reference_dimension_key,
     reference_group_publication_key,
@@ -102,6 +106,34 @@ def test_reference_layout_keys() -> None:
         reference_dimension_key(digest, "planets")
     with pytest.raises(ValueError, match="Unsupported manufacturing table"):
         reference_manufacturing_key(digest, "invention")
+
+
+def test_order_snapshot_layout_keys() -> None:
+    from datetime import date
+
+    d = date(2026, 1, 15)
+    ts = "2026-01-15_00-05-00"
+    assert (
+        market_orders_original_key(d, ts)
+        == "originals/everef/market-orders/2026-01-15/market-orders-2026-01-15_00-05-00.v3.csv.bz2"
+    )
+    assert (
+        market_orders_typed_key(d, ts)
+        == "typed/everef/market-orders/source_date=2026-01-15/market-orders-2026-01-15_00-05-00.parquet"
+    )
+    assert (
+        fuzzwork_orders_original_key(d, 12345, ts)
+        == "originals/everef/fuzzwork-orders/2026-01-15/fuzzwork-orderset-12345-2026-01-15_00-05-00.csv.gz"
+    )
+    assert (
+        fuzzwork_orders_typed_key(d, 12345, ts)
+        == "typed/everef/fuzzwork-orders/source_date=2026-01-15/fuzzwork-orderset-12345-2026-01-15_00-05-00.parquet"
+    )
+
+    with pytest.raises(ValueError, match="snapshot_time"):
+        market_orders_typed_key(d, "bad-ts")
+    with pytest.raises(ValueError, match="order_set_id"):
+        fuzzwork_orders_typed_key(d, -1, ts)
 
 
 class TestLocalFilesystemStorage:

@@ -62,6 +62,17 @@ class EverefCliConfig:
 
 
 @dataclass(frozen=True)
+class EverefOrderSnapshotsCliConfig:
+    storage: StorageCliConfig
+    everef_base_url: str
+    start_date: date
+    end_date: date
+    download_workers: int = 4
+    http_timeout_seconds: float = 30.0
+    http_max_retries: int = 3
+
+
+@dataclass(frozen=True)
 class EverefReferencesCliConfig:
     storage: StorageCliConfig
     everef_base_url: str

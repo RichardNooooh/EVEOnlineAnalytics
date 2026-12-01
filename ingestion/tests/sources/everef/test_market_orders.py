@@ -1,311 +1,220 @@
 from __future__ import annotations
 
 import bz2
-import logging
-import pathlib
-from datetime import date
-from typing import TYPE_CHECKING, ClassVar
-from unittest.mock import MagicMock, patch
+import threading
+from datetime import UTC, date, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING
 
+import duckdb
 import pytest
-from eve_ingest.ducklake.raw_tables import RawDuckLakeProvenanceTable, RawDuckLakeTable
-from eve_ingest.publication.results import PublishResult
-from eve_ingest.publication.specs import AppendSnapshotRows, DatasetPublisherSpec
-from eve_ingest.raw_objects import UpdateMode
-from eve_ingest.sources.everef import discovery as everef_discovery
-from eve_ingest.sources.everef.csv_io import parse_csv_to_arrow
-from eve_ingest.sources.everef.discovery import list_snapshots
+from eve_ingest.cli.config import EverefOrderSnapshotsCliConfig, StorageCliConfig
 from eve_ingest.sources.everef.market_orders import (
-    _MARKET_ORDERS_SQL_SCHEMA,
-    _SNAPSHOT_RE,
-    PUBLISHER_SPEC,
-    _decompressed_snapshot_csv,
-    discover_objects,
-    publish_one,
+    acquire_market_order_snapshots,
+    parse_market_orders_snapshot_time,
+    run_pipeline,
 )
-from tests.sources.everef.conftest import make_cache_result
+from eve_ingest.sources.everef.order_snapshots_client import EverefOrderSnapshotsClient
+from eve_ingest.storage import (
+    LocalFilesystemStorage,
+    market_orders_original_key,
+    market_orders_typed_key,
+)
 
 if TYPE_CHECKING:
-    from eve_ingest.publication.prepared_source import PreparedSnapshotSqlSource
+    from pathlib import Path
+    from types import TracebackType
 
-logger = logging.getLogger("eve_ingest.sources.everef")
-
-
-def test_publisher_spec_declares_market_order_mutations() -> None:
-    assert PUBLISHER_SPEC.dataset_name == "market-orders"
-    assert PUBLISHER_SPEC.update_mode is UpdateMode.SNAPSHOT
-    assert PUBLISHER_SPEC.data_tables == (RawDuckLakeTable.MARKET_ORDERS,)
-    assert PUBLISHER_SPEC.provenance_tables == (RawDuckLakeProvenanceTable.MARKET_ORDERS_OBJECTS,)
-    assert isinstance(PUBLISHER_SPEC, DatasetPublisherSpec)
-    assert isinstance(PUBLISHER_SPEC.write_policy, AppendSnapshotRows)
-    assert PUBLISHER_SPEC.scope_for({"source_date": "2026-01-01"}) == ("raw:market_orders:source_date=2026-01-01")
+_HEADER = (
+    "duration,is_buy_order,issued,location_id,min_volume,order_id,price,range,"
+    "system_id,type_id,volume_remain,volume_total,http_last_modified,station_id,region_id,constellation_id\n"
+)
 
 
-@pytest.fixture
-def snapshot_html() -> str:
-    return (
-        '<html><body><a href="market-orders-2026-01-01_00-00-00.v3.csv.bz2">link1</a>'
-        '<a href="market-orders-2026-01-01_12-00-00.v3.csv.bz2">link2</a></body></html>'
-    )
+def make_market_orders_bz2(rows: list[str]) -> bytes:
+    csv_text = _HEADER + "".join(f"{row}\n" for row in rows)
+    return bz2.compress(csv_text.encode("utf-8"))
 
 
-@pytest.fixture
-def real_listing_html() -> str:
-    path = pathlib.Path(__file__).parent.parent.parent / "fixtures" / "everef" / "market-orders-listing-2025-01-01.html"
-    return path.read_text()
+class OrderSnapshotFixtureServer:
+    """In-process HTTP server serving Everef / Fuzzwork daily directory listings and archives."""
+
+    def __init__(self, *, listings: dict[str, list[str]], archives: dict[str, bytes]) -> None:
+        self.listings = listings
+        self.archives = archives
+        self.requested_paths: list[str] = []
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def base_url(self) -> str:
+        assert self._server is not None
+        host, port = self._server.server_address[:2]
+        return f"http://{host}:{port}"
+
+    def __enter__(self) -> OrderSnapshotFixtureServer:
+        fixture = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                with fixture._lock:
+                    fixture.requested_paths.append(self.path)
+                if self.path in fixture.listings:
+                    links = "\n".join(f'<a href="{name}">{name}</a>' for name in fixture.listings[self.path])
+                    body = f"<html><body>{links}</body></html>".encode()
+                    self._send(200, "text/html", body)
+                    return
+                if self.path in fixture.archives:
+                    self._send(200, "application/octet-stream", fixture.archives[self.path])
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def _send(self, status: int, content_type: str, body: bytes) -> None:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
 
 
-class TestListSnapshots:
-    def test_extracts_filenames(self, snapshot_html: str) -> None:
-        client = MagicMock()
-        client.fetch_text.return_value = snapshot_html
-        filenames = list_snapshots("market-orders/history", date(2026, 1, 1), _SNAPSHOT_RE, client)
-        assert filenames == [
-            "market-orders-2026-01-01_00-00-00.v3.csv.bz2",
-            "market-orders-2026-01-01_12-00-00.v3.csv.bz2",
+def test_parse_market_orders_snapshot_time() -> None:
+    assert parse_market_orders_snapshot_time("market-orders-2026-01-01_00-05-00.v3.csv.bz2") == "2026-01-01_00-05-00"
+    with pytest.raises(ValueError, match="Unexpected Everef market-orders filename"):
+        parse_market_orders_snapshot_time("market-orders-2026-01-01_00-05-00.v2.csv.bz2")
+
+
+def test_market_orders_parquet_replay_idempotency_and_multi_snapshot_duckdb(tmp_path: Path) -> None:
+    d = date(2026, 1, 1)
+    f1 = "market-orders-2026-01-01_00-05-00.v3.csv.bz2"
+    f2 = "market-orders-2026-01-01_00-10-00.v3.csv.bz2"
+
+    # Same order_id=1001 appears in both snapshots with updated volume_remain
+    snap1 = make_market_orders_bz2(
+        [
+            "90,false,2026-01-01T00:00:00Z,60003760,1,1001,4.50,region,30000142,34,1000,1000,2026-01-01T00:04:00Z,60003760,10000002,20000020",
+            "30,true,2026-01-01T00:01:00Z,60003760,1,1002,4.10,station,30000142,34,500,500,2026-01-01T00:04:00Z,60003760,10000002,20000020",
         ]
-
-    def test_empty_html_warns(self, caplog: pytest.LogCaptureFixture) -> None:
-        client = MagicMock()
-        client.fetch_text.return_value = "<html></html>"
-        logger.addHandler(caplog.handler)
-        try:
-            with caplog.at_level(logging.WARNING, logger=logger.name):
-                filenames = list_snapshots("market-orders/history", date(2026, 1, 1), _SNAPSHOT_RE, client)
-        finally:
-            logger.removeHandler(caplog.handler)
-        assert filenames == []
-        assert "No snapshots discovered source_date=2026-01-01" in caplog.text
-        assert "prefix=market-orders/history" in caplog.text
-
-
-class TestBuildRawObjectRequests:
-    def test_creates_objects_for_snapshots(self) -> None:
-        html = (
-            '<html><body><a href="market-orders-2026-01-01_00-00-00.v3.csv.bz2">link1</a>'
-            '<a href="market-orders-2026-01-01_12-00-00.v3.csv.bz2">link2</a></body></html>'
-        )
-        with patch.object(everef_discovery, "EverefSnapshotClient") as mock_cls:
-            mock_cls.return_value.__enter__.return_value.fetch_text.return_value = html
-            objects = discover_objects(MagicMock(start_date=date(2026, 1, 1), end_date=date(2026, 1, 1)))
-
-        assert len(objects) == 2
-        assert objects[0].identity_key == {"source_date": "2026-01-01", "snapshot_time": "2026-01-01_00-00-00"}
-        assert objects[1].identity_key == {"source_date": "2026-01-01", "snapshot_time": "2026-01-01_12-00-00"}
-
-    def test_logs_daily_snapshot_summary(self, caplog: pytest.LogCaptureFixture) -> None:
-        html = (
-            '<html><body><a href="market-orders-2026-01-01_00-00-00.v3.csv.bz2">link1</a>'
-            '<a href="market-orders-2026-01-01_12-00-00.v3.csv.bz2">link2</a></body></html>'
-        )
-        with patch.object(everef_discovery, "EverefSnapshotClient") as mock_cls:
-            mock_cls.return_value.__enter__.return_value.fetch_text.return_value = html
-            logger.addHandler(caplog.handler)
-            try:
-                with caplog.at_level(logging.INFO, logger=logger.name):
-                    discover_objects(MagicMock(start_date=date(2026, 1, 1), end_date=date(2026, 1, 1)))
-            finally:
-                logger.removeHandler(caplog.handler)
-
-        assert "Snapshot listing source_date=2026-01-01 snapshot_count=2" in caplog.text
-        assert "first=market-orders-2026-01-01_00-00-00.v3.csv.bz2" in caplog.text
-        assert "last=market-orders-2026-01-01_12-00-00.v3.csv.bz2" in caplog.text
-
-    def test_skips_dates_with_no_snapshots(self) -> None:
-        with patch.object(everef_discovery, "EverefSnapshotClient") as mock_cls:
-            mock_cls.return_value.__enter__.return_value.fetch_text.return_value = "<html></html>"
-            objects = discover_objects(MagicMock(start_date=date(2026, 1, 1), end_date=date(2026, 1, 1)))
-        assert objects == []
-
-
-class TestListSnapshotsWithRealFixture:
-    fixture_date = date(2025, 1, 1)
-
-    # Hardcoded from the real everef listing for 2025-01-01.
-    # Regenerate by running the extraction against the fixture HTML.
-    EXPECTED_FILENAMES: ClassVar[list[str]] = [
-        "market-orders-2025-01-01_00-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_00-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_01-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_01-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_02-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_02-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_03-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_03-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_04-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_04-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_05-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_05-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_06-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_06-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_07-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_07-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_08-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_08-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_09-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_09-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_10-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_10-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_11-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_12-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_12-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_13-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_13-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_14-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_14-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_15-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_15-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_16-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_16-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_17-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_17-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_18-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_18-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_19-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_19-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_20-15-05.v3.csv.bz2",
-        "market-orders-2025-01-01_20-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_21-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_21-45-05.v3.csv.bz2",
-        "market-orders-2025-01-01_22-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_22-45-06.v3.csv.bz2",
-        "market-orders-2025-01-01_23-15-06.v3.csv.bz2",
-        "market-orders-2025-01-01_23-45-06.v3.csv.bz2",
-    ]
-
-    def test_extracts_all_snapshots(self, real_listing_html: str) -> None:
-        client = MagicMock()
-        client.fetch_text.return_value = real_listing_html
-        filenames = list_snapshots("market-orders/history", self.fixture_date, _SNAPSHOT_RE, client)
-        assert filenames == self.EXPECTED_FILENAMES
-
-
-class TestBuildRawObjectsWithRealFixture:
-    fixture_date = date(2025, 1, 1)
-    EXPECTED_FILENAMES = TestListSnapshotsWithRealFixture.EXPECTED_FILENAMES
-
-    def test_builds_raw_objects_from_real_listing(self, real_listing_html: str) -> None:
-        with patch.object(everef_discovery, "EverefSnapshotClient") as mock_cls:
-            mock_cls.return_value.__enter__.return_value.fetch_text.return_value = real_listing_html
-            objects = discover_objects(MagicMock(start_date=self.fixture_date, end_date=self.fixture_date))
-        assert len(objects) == len(self.EXPECTED_FILENAMES)
-
-        first_id = self.EXPECTED_FILENAMES[0].replace("market-orders-", "").replace(".v3.csv.bz2", "")
-        assert objects[0].identity_key == {"source_date": "2025-01-01", "snapshot_time": first_id}
-        assert objects[0].source_url == (
-            f"https://data.everef.net/market-orders/history/2025/2025-01-01/{self.EXPECTED_FILENAMES[0]}"
-        )
-
-        last_id = self.EXPECTED_FILENAMES[-1].replace("market-orders-", "").replace(".v3.csv.bz2", "")
-        assert objects[-1].identity_key == {"source_date": "2025-01-01", "snapshot_time": last_id}
-        assert objects[-1].source_url == (
-            f"https://data.everef.net/market-orders/history/2025/2025-01-01/{self.EXPECTED_FILENAMES[-1]}"
-        )
-
-
-class TestParseCsvToArrow:
-    CSV_CONTENT = (
-        "duration,is_buy_order,issued,location_id,min_volume,order_id,price,range,"
-        "system_id,type_id,volume_remain,volume_total,http_last_modified,station_id,region_id,constellation_id\n"
-        "30,True,2026-01-01T00:00:00Z,60000001,1,1,9.99,0,30000001,34,10,100,"
-        "2026-01-01T00:00:00Z,60000001,10000001,20000001\n"
+    )
+    snap2 = make_market_orders_bz2(
+        [
+            "90,false,2026-01-01T00:00:00Z,60003760,1,1001,4.50,region,30000142,34,750,1000,2026-01-01T00:09:00Z,60003760,10000002,20000020",
+        ]
     )
 
-    @pytest.fixture
-    def csv_path(self, tmp_path: pathlib.Path) -> pathlib.Path:
-        path = tmp_path / "market-orders-2026-01-01_00-00-00.v3.csv.bz2"
-        with bz2.open(path, "wt") as f:
-            f.write(self.CSV_CONTENT)
-        return path
+    listings = {"/market-orders/history/2026/2026-01-01/": [f1, f2]}
+    archives = {
+        f"/market-orders/history/2026/2026-01-01/{f1}": snap1,
+        f"/market-orders/history/2026/2026-01-01/{f2}": snap2,
+    }
 
-    def test_parses_without_provenance(self, csv_path: pathlib.Path) -> None:
-        result = make_cache_result(
-            str(csv_path),
-            content_length=csv_path.stat().st_size,
-            last_modified="2026-01-01T00:00:00Z",
-            dataset_name="market-orders",
-            identity_key={"source_date": "2026-01-01", "snapshot_time": "2026-01-01_00-00-00"},
-            source_url="https://data.everef.net/market-orders/history/2026/2026-01-01/market-orders-2026-01-01_00-00-00.v3.csv.bz2",
+    data_root = tmp_path / "data"
+    storage = LocalFilesystemStorage(data_root)
+    with OrderSnapshotFixtureServer(listings=listings, archives=archives) as server:
+        config = EverefOrderSnapshotsCliConfig(
+            storage=StorageCliConfig(local=True, data_root=str(data_root)),
+            everef_base_url=server.base_url,
+            start_date=d,
+            end_date=d,
+            download_workers=2,
+            http_max_retries=0,
         )
-        table = parse_csv_to_arrow(result)
+        assert run_pipeline(config) == 0
 
-        assert "order_id" in table.column_names
-        assert "station_id" in table.column_names
-        assert "constellation_id" in table.column_names
-        assert "_source_market_date" not in table.column_names
-        assert "_source_local_path" not in table.column_names
-        assert len(table) == 1
-        assert table.column("order_id")[0].as_py() == 1
-        assert table.column("station_id")[0].as_py() == 60000001
-        assert table.column("constellation_id")[0].as_py() == 20000001
+        # Replay same date range: skips both with zero archive downloads and zero duplicate rows
+        server.requested_paths.clear()
+        assert run_pipeline(config) == 0
+        assert server.requested_paths == ["/market-orders/history/2026/2026-01-01/"]
 
-    def test_zero_row_warning(self, tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
-        path = tmp_path / "empty.csv.bz2"
-        with bz2.open(path, "wt") as f:
-            f.write("order_id,type_id\n")
-        result = make_cache_result(
-            str(path),
-            dataset_name="market-orders",
-            identity_key={"source_date": "2026-01-01", "snapshot_time": "2026-01-01_00-00-00"},
-            source_url="https://data.everef.net/market-orders/history/2026/2026-01-01/market-orders-2026-01-01_00-00-00.v3.csv.bz2",
+        # Remove one typed Parquet while keeping original: converges without re-downloading
+        storage.resolve_path(market_orders_typed_key(d, "2026-01-01_00-05-00")).unlink()
+        server.requested_paths.clear()
+        assert run_pipeline(config) == 0
+        assert not any(p.endswith(".bz2") for p in server.requested_paths)
+
+    assert storage.read_bytes(market_orders_original_key(d, "2026-01-01_00-05-00")) == snap1
+    assert storage.read_bytes(market_orders_original_key(d, "2026-01-01_00-10-00")) == snap2
+
+    con = duckdb.connect(":memory:")
+    try:
+        cols = {
+            row[0]
+            for row in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{data_root}/typed/everef/market-orders/source_date=*/*.parquet', hive_partitioning=true)"
+            ).fetchall()
+        }
+        assert "snapshot_ts" in cols
+        assert "source_date" in cols
+        assert "expires" not in cols
+        assert "reported_by" not in cols
+        assert "source_ref_id" not in cols
+
+        rows = con.execute(
+            f"""
+            SELECT order_id, volume_remain, snapshot_ts
+            FROM read_parquet('{data_root}/typed/everef/market-orders/source_date=*/*.parquet', hive_partitioning=true)
+            WHERE order_id = 1001
+            ORDER BY snapshot_ts
+            """
+        ).fetchall()
+        assert rows == [
+            (1001, 1000, datetime(2026, 1, 1, 0, 5, 0, tzinfo=UTC)),
+            (1001, 750, datetime(2026, 1, 1, 0, 10, 0, tzinfo=UTC)),
+        ]
+        total = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{data_root}/typed/everef/market-orders/source_date=*/*.parquet', hive_partitioning=true)"
+        ).fetchone()
+        assert total == (3,)
+    finally:
+        con.close()
+
+
+def test_market_orders_rejects_duplicate_order_id_within_snapshot(tmp_path: Path) -> None:
+    d = date(2026, 1, 2)
+    fname = "market-orders-2026-01-02_01-00-00.v3.csv.bz2"
+    dup_payload = make_market_orders_bz2(
+        [
+            "90,false,2026-01-02T00:00:00Z,60003760,1,5555,4.50,region,30000142,34,100,100,2026-01-02T00:59:00Z,60003760,10000002,20000020",
+            "90,false,2026-01-02T00:00:00Z,60003760,1,5555,4.50,region,30000142,34,100,100,2026-01-02T00:59:00Z,60003760,10000002,20000020",
+        ]
+    )
+    storage = LocalFilesystemStorage(tmp_path / "data")
+    with (
+        OrderSnapshotFixtureServer(
+            listings={"/market-orders/history/2026/2026-01-02/": [fname]},
+            archives={f"/market-orders/history/2026/2026-01-02/{fname}": dup_payload},
+        ) as server,
+        EverefOrderSnapshotsClient(base_url=server.base_url, max_retries=0) as client,
+    ):
+        summary = acquire_market_order_snapshots(
+            storage=storage,
+            client=client,
+            start_date=d,
+            end_date=d,
+            download_workers=1,
         )
-        logger.addHandler(caplog.handler)
-        try:
-            with caplog.at_level(logging.WARNING, logger=logger.name):
-                table = parse_csv_to_arrow(result)
-        finally:
-            logger.removeHandler(caplog.handler)
-        assert len(table) == 0
-        assert "Zero-row CSV file" in caplog.text
 
-
-def test_publish_one_calls_append_snapshot_sql(monkeypatch: pytest.MonkeyPatch) -> None:
-    result = make_cache_result(
-        "/tmp/fake.csv.bz2",
-        dataset_name="market-orders",
-        identity_key={"source_date": "2026-01-01", "snapshot_time": "2026-01-01_00-00-00"},
-        source_url="https://data.everef.net/market-orders/history/2026/2026-01-01/market-orders-2026-01-01_00-00-00.v3.csv.bz2",
-    )
-    ctx = MagicMock()
-    ctx.source_ref_id.return_value = "fake_soid"
-    ctx.quote_sql_string.side_effect = lambda value: repr(value)
-    ctx.append_snapshot_sql.return_value = PublishResult(
-        success=True,
-        source_date="2026-01-01",
-        write_metrics=(MagicMock(attempted_rows=0, inserted_rows=0, matched_rows=0),),
-    )
-
-    from contextlib import contextmanager
-
-    @contextmanager
-    def fake_decompressed_snapshot_csv(path: str):
-        yield path.removesuffix(".bz2")
-
-    monkeypatch.setattr(
-        "eve_ingest.sources.everef.market_orders._decompressed_snapshot_csv",
-        fake_decompressed_snapshot_csv,
-    )
-
-    outcome = publish_one(result, ctx)
-    assert outcome.success is True
-    assert outcome.source_date == "2026-01-01"
-    assert len(outcome.write_metrics) == 1
-    ctx.append_snapshot_sql.assert_called_once()
-    call_args = ctx.append_snapshot_sql.call_args
-    prepared: PreparedSnapshotSqlSource = call_args[0][0]
-    assert prepared.table is RawDuckLakeTable.MARKET_ORDERS
-    assert _MARKET_ORDERS_SQL_SCHEMA.strip() in prepared.sql_source.sql
-    assert call_args.kwargs["source_ref_id"] == "fake_soid"
-
-
-def test_decompressed_snapshot_csv_creates_local_csv(tmp_path: pathlib.Path) -> None:
-    compressed_path = tmp_path / "market-orders.csv.bz2"
-    with bz2.open(compressed_path, "wt") as handle:
-        handle.write("order_id\n1\n")
-
-    with _decompressed_snapshot_csv(str(compressed_path)) as csv_path:
-        extracted = pathlib.Path(csv_path)
-        assert extracted.exists() is True
-        assert extracted.read_text() == "order_id\n1\n"
-
-    assert extracted.exists() is False
+    assert fname in summary.failed_snapshots
+    assert "duplicate order_id" in summary.failed_snapshots[fname]
+    assert not storage.exists(market_orders_typed_key(d, "2026-01-02_01-00-00"))

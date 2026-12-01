@@ -283,13 +283,8 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
     assert "AWS_ACCESS_KEY_ID" not in bf_ref_task.environment
     assert "AWS_SECRET_ACCESS_KEY" not in bf_ref_task.environment
 
-    for order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
-        order_dag = getattr(module, order_dag_id)
-        order_task = order_dag["task"]
-        assert getattr(order_task, "pool", None) is None
-        assert getattr(order_task, "pool_slots", None) is None
-        assert "--ducklake-catalog" in order_task.command
-        assert "--local" not in order_task.command
+    for removed_order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
+        assert not hasattr(module, removed_order_dag_id)
 
 
 def test_backfill_dags_respect_custom_writer_pool_in_s3_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,9 +306,8 @@ def test_backfill_dags_respect_custom_writer_pool_in_s3_mode(monkeypatch: pytest
         assert "--s3-bucket" in task.command
         assert "eve-market-prod" in task.command
 
-    for order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
-        order_task = getattr(module, order_dag_id)["task"]
-        assert getattr(order_task, "pool", None) is None
+    for removed_order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
+        assert not hasattr(module, removed_order_dag_id)
 
 
 def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_inputs(
@@ -340,10 +334,11 @@ def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_input
     assert ref_task.command == ["everef", "references", "--local", "--data-root", "/opt/eve-market/data"]
     assert "AWS_ACCESS_KEY_ID" not in ref_task.environment
 
-    for legacy_task_id in ("bootstrap_raw_ducklake", "sync_raw_market_orders", "sync_raw_fuzzwork_orders"):
-        legacy_task = tasks_by_id[legacy_task_id]
-        assert getattr(legacy_task, "pool", None) is None
-        assert getattr(legacy_task, "pool_slots", None) is None
+    assert "sync_raw_market_orders" not in tasks_by_id
+    assert "sync_raw_fuzzwork_orders" not in tasks_by_id
+    legacy_task = tasks_by_id["bootstrap_raw_ducklake"]
+    assert getattr(legacy_task, "pool", None) is None
+    assert getattr(legacy_task, "pool_slots", None) is None
 
 
 def test_daily_market_refresh_and_publish_marts_dags_wire_pool_and_dependencies(

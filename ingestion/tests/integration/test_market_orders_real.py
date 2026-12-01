@@ -1,181 +1,192 @@
 from __future__ import annotations
 
-import bz2
-from datetime import UTC
-from typing import TYPE_CHECKING
+import json
+import time
+from datetime import date
+from typing import TYPE_CHECKING, Any
 
+import boto3
+import duckdb
 import pytest
-from eve_ingest.ducklake.provenance import SourceObjectProvenanceRepository
-from eve_ingest.ducklake.raw_publish import RawTablePublisher
-from eve_ingest.ducklake.raw_tables import RawDuckLakeProvenanceTable, RawDuckLakeTable, compute_source_ref_id
-from eve_ingest.ducklake.session import DuckLakeSession
-from eve_ingest.publication.context import PublishContext
-from eve_ingest.publication.service import PublicationService
-from eve_ingest.publication.source_prep import SourcePreparationContext
-from eve_ingest.publication.specs import AppendSnapshotRows, DatasetPublisherSpec, SourceDateScope
-from eve_ingest.raw_objects import UpdateMode
-from eve_ingest.sources.everef.market_orders import publish_one
-from tests.sources.everef.conftest import make_cache_result
-
-from .conftest import ATTACH, create_lock_token
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+from eve_ingest.__main__ import main
+from eve_ingest.storage import market_orders_original_key, market_orders_typed_key
+from testcontainers.core.container import DockerContainer
+from tests.sources.everef.test_market_orders import (
+    OrderSnapshotFixtureServer,
+    make_market_orders_bz2,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _write_orders_file(path: Path, price: float) -> None:
-    path.write_bytes(
-        bz2.compress(
-            (
-                "duration,is_buy_order,issued,location_id,min_volume,order_id,price,range,system_id,type_id,volume_remain,volume_total,http_last_modified,station_id,region_id,constellation_id\n"
-                f"30,True,2026-01-01T00:00:00Z,60000001,1,1,{price},0,30000001,34,10,100,2026-01-01T00:00:00Z,60000001,10000001,20000001\n"
-            ).encode()
-        )
-    )
+def _wait_for_seaweedfs_s3(client: Any, *, timeout_seconds: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            client.list_buckets()
+            return
+        except (ClientError, BotoCoreError) as exc:
+            last_error = exc
+            time.sleep(0.5)
+    raise TimeoutError(f"SeaweedFS S3 endpoint did not become ready within {timeout_seconds}s: {last_error}")
 
 
 @pytest.mark.real_duckdb
-def test_process_result_is_idempotent_for_same_market_orders_source_object(shared_con, tmp_path: Path) -> None:
-    file_path = tmp_path / "market-orders.csv.bz2"
-    _write_orders_file(file_path, price=9.99)
+def test_cli_local_market_orders_parquet_and_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE"):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "missing-aws-creds"))
 
-    result = make_cache_result(
-        str(file_path),
-        content_length=file_path.stat().st_size,
-        last_modified="2026-01-01T00:00:00Z",
-        dataset_name="market-orders",
-        identity_key={"source_date": "2026-01-01", "snapshot_time": "2026-01-01_00-00-00"},
-        source_url="https://data.everef.net/market-orders/history/2026/2026-01-01/market-orders.csv.bz2",
+    f1 = "market-orders-2026-01-01_00-05-00.v3.csv.bz2"
+    snap1 = make_market_orders_bz2(
+        [
+            "90,false,2026-01-01T00:00:00Z,60003760,1,1001,4.50,region,30000142,34,1000,1000,2026-01-01T00:04:00Z,60003760,10000002,20000020",
+        ]
+    )
+    data_root = tmp_path / "local-root"
+    with OrderSnapshotFixtureServer(
+        listings={"/market-orders/history/2026/2026-01-01/": [f1]},
+        archives={f"/market-orders/history/2026/2026-01-01/{f1}": snap1},
+    ) as server:
+        argv = [
+            "everef",
+            "market-orders",
+            "--start-date",
+            "2026-01-01",
+            "--end-date",
+            "2026-01-01",
+            "--local",
+            "--data-root",
+            str(data_root),
+            "--everef-base-url",
+            server.base_url,
+        ]
+        assert main(argv) == 0
+        server.requested_paths.clear()
+        assert main(argv) == 0
+        assert server.requested_paths == ["/market-orders/history/2026/2026-01-01/"]
+
+    d = date(2026, 1, 1)
+    assert (data_root / market_orders_original_key(d, "2026-01-01_00-05-00")).is_file()
+    parquet_path = data_root / market_orders_typed_key(d, "2026-01-01_00-05-00")
+    assert parquet_path.is_file()
+    con = duckdb.connect(":memory:")
+    try:
+        assert con.execute(f"SELECT order_id, price FROM read_parquet('{parquet_path}')").fetchall() == [(1001, 4.5)]
+    finally:
+        con.close()
+
+
+@pytest.mark.integration
+def test_cli_seaweedfs_s3_market_orders_and_no_local_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s3_config_path = tmp_path / "seaweedfs-s3.json"
+    s3_config_path.write_text(
+        json.dumps(
+            {
+                "identities": [
+                    {
+                        "name": "test-admin",
+                        "credentials": [{"accessKey": "test-access-key", "secretKey": "test-secret-key"}],
+                        "actions": ["Admin", "Read", "Write", "List", "Tagging"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    bucket = "eve-market-orders-test"
+    prefix = "orders-run"
+    f1 = "market-orders-2026-01-01_00-05-00.v3.csv.bz2"
+    snap1 = make_market_orders_bz2(
+        [
+            "90,false,2026-01-01T00:00:00Z,60003760,1,1001,4.50,region,30000142,34,1000,1000,2026-01-01T00:04:00Z,60003760,10000002,20000020",
+        ]
     )
 
-    lock_token = create_lock_token()
-    with DuckLakeSession(ATTACH, lock_token=lock_token) as session:
-        raw_tables = RawTablePublisher(session, lock_token=lock_token)
-        provenance = SourceObjectProvenanceRepository(session, lock_token=lock_token)
-        spec = DatasetPublisherSpec(
-            dataset_name="market-orders",
-            update_mode=UpdateMode.SNAPSHOT,
-            data_tables=(RawDuckLakeTable.MARKET_ORDERS,),
-            provenance_tables=(RawDuckLakeProvenanceTable.MARKET_ORDERS_OBJECTS,),
-            publication_scope=SourceDateScope("market_orders"),
-            write_policy=AppendSnapshotRows(),
-        )
-        prep_ctx = SourcePreparationContext(session=session)
-        service = PublicationService(
-            raw_tables=raw_tables,
-            provenance=provenance,
-            session=session,
-            spec=spec,
-        )
-        ctx = PublishContext(
-            spec=spec,
-            prep_ctx=prep_ctx,
-            service=service,
-            publication_scope="raw:market_orders:source_date=2026-01-01",
-        )
-
-        first_outcome = publish_one(result, ctx)
-
-    assert first_outcome.success is True
-    assert first_outcome.source_date == "2026-01-01"
-    assert len(first_outcome.write_metrics) == 1
-    assert first_outcome.write_metrics[0].inserted_rows == 1
-    assert first_outcome.write_metrics[0].matched_rows == 0
-
-    lock_token = create_lock_token()
-    with DuckLakeSession(ATTACH, lock_token=lock_token) as session:
-        raw_tables = RawTablePublisher(session, lock_token=lock_token)
-        provenance = SourceObjectProvenanceRepository(session, lock_token=lock_token)
-        prep_ctx = SourcePreparationContext(session=session)
-        service = PublicationService(
-            raw_tables=raw_tables,
-            provenance=provenance,
-            session=session,
-            spec=spec,
-        )
-        ctx = PublishContext(
-            spec=spec,
-            prep_ctx=prep_ctx,
-            service=service,
-            publication_scope="raw:market_orders:source_date=2026-01-01",
-        )
-        second_outcome = publish_one(result, ctx)
-
-    assert second_outcome.success is True
-    assert second_outcome.source_date == "2026-01-01"
-    assert second_outcome.write_metrics == ()
-
-    rows = shared_con.execute(
-        f'SELECT order_id, price FROM "memory"."raw"."{RawDuckLakeTable.MARKET_ORDERS.value}" ORDER BY price'
-    ).fetchall()
-
-    assert rows == [(1, 9.99)]
-
-
-@pytest.mark.real_duckdb
-def test_process_result_writes_native_metadata_and_provenance(shared_con, tmp_path: Path) -> None:
-    file_path = tmp_path / "market-orders.csv.bz2"
-    _write_orders_file(file_path, price=12.34)
-
-    result = make_cache_result(
-        str(file_path),
-        content_length=file_path.stat().st_size,
-        last_modified="2026-01-01T00:00:00Z",
-        dataset_name="market-orders",
-        identity_key={"source_date": "2026-01-01", "snapshot_time": "2026-01-01_00-00-00"},
-        source_url="https://data.everef.net/market-orders/history/2026/2026-01-01/market-orders.csv.bz2",
+    container = (
+        DockerContainer("chrislusf/seaweedfs:4.55")
+        .with_command("server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data")
+        .with_volume_mapping(str(s3_config_path), "/etc/seaweedfs/s3.json", mode="ro")
+        .with_exposed_ports(8333)
     )
-
-    lock_token = create_lock_token()
-    with DuckLakeSession(ATTACH, lock_token=lock_token) as session:
-        raw_tables = RawTablePublisher(session, lock_token=lock_token)
-        provenance = SourceObjectProvenanceRepository(session, lock_token=lock_token)
-        spec = DatasetPublisherSpec(
-            dataset_name="market-orders",
-            update_mode=UpdateMode.SNAPSHOT,
-            data_tables=(RawDuckLakeTable.MARKET_ORDERS,),
-            provenance_tables=(RawDuckLakeProvenanceTable.MARKET_ORDERS_OBJECTS,),
-            publication_scope=SourceDateScope("market_orders"),
-            write_policy=AppendSnapshotRows(),
+    with container as seaweedfs:
+        host = seaweedfs.get_container_host_ip()
+        port = seaweedfs.get_exposed_port(8333)
+        endpoint_url = f"http://{host}:{port}"
+        s3_client = boto3.client(
+            "s3",
+            endpoint_url=endpoint_url,
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            region_name="us-east-1",
+            config=Config(s3={"addressing_style": "path"}),
         )
-        prep_ctx = SourcePreparationContext(session=session)
-        service = PublicationService(
-            raw_tables=raw_tables,
-            provenance=provenance,
-            session=session,
-            spec=spec,
-        )
-        ctx = PublishContext(
-            spec=spec,
-            prep_ctx=prep_ctx,
-            service=service,
-            publication_scope="raw:market_orders:source_date=2026-01-01",
-        )
+        _wait_for_seaweedfs_s3(s3_client)
+        s3_client.create_bucket(Bucket=bucket)
 
-        outcome = publish_one(result, ctx)
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+        monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+        unused_local = tmp_path / "unused-local"
+        monkeypatch.setenv("EVE_MARKET_DATA_ROOT", str(unused_local))
 
-    assert outcome.success is True
-    expected_source_ref_id = compute_source_ref_id("everef", "market_orders", result.version.source_url)
+        with OrderSnapshotFixtureServer(
+            listings={"/market-orders/history/2026/2026-01-01/": [f1]},
+            archives={f"/market-orders/history/2026/2026-01-01/{f1}": snap1},
+        ) as server:
+            assert (
+                main(
+                    [
+                        "everef",
+                        "market-orders",
+                        "--start-date",
+                        "2026-01-01",
+                        "--end-date",
+                        "2026-01-01",
+                        "--s3-bucket",
+                        bucket,
+                        "--s3-prefix",
+                        prefix,
+                        "--s3-endpoint-url",
+                        endpoint_url,
+                        "--s3-region",
+                        "us-east-1",
+                        "--everef-base-url",
+                        server.base_url,
+                    ]
+                )
+                == 0
+            )
 
-    raw_rows = shared_con.execute(
-        f'''SELECT order_id, price, source_ref_id, source_market_date, snapshot_ts
-        FROM "memory"."raw"."{RawDuckLakeTable.MARKET_ORDERS.value}"'''
-    ).fetchall()
-    assert len(raw_rows) == 1
-    order_id, price, source_ref_id, source_market_date, snapshot_ts = raw_rows[0]
-    assert order_id == 1
-    assert price == 12.34
-    assert source_ref_id == expected_source_ref_id
-    assert str(source_market_date) == "2026-01-01"
-    assert snapshot_ts.astimezone(UTC).isoformat() == "2026-01-01T00:00:00+00:00"
+            assert not unused_local.exists()
+            d = date(2026, 1, 1)
+            s3_client.head_object(Bucket=bucket, Key=f"{prefix}/{market_orders_original_key(d, '2026-01-01_00-05-00')}")
+            s3_client.head_object(Bucket=bucket, Key=f"{prefix}/{market_orders_typed_key(d, '2026-01-01_00-05-00')}")
 
-    provenance_rows = shared_con.execute(
-        f'''SELECT source_ref_id, status, source_market_date, snapshot_ts
-        FROM "memory"."raw"."{RawDuckLakeProvenanceTable.MARKET_ORDERS_OBJECTS.value}"'''
-    ).fetchall()
-    assert len(provenance_rows) == 1
-    provenance_source_ref_id, status, provenance_source_market_date, provenance_snapshot_ts = provenance_rows[0]
-    assert provenance_source_ref_id == expected_source_ref_id
-    assert status == "ingested"
-    assert provenance_source_market_date == source_market_date
-    assert provenance_snapshot_ts.astimezone(UTC).isoformat() == "2026-01-01T00:00:00+00:00"
+            bad_s3_exit = main(
+                [
+                    "everef",
+                    "market-orders",
+                    "--start-date",
+                    "2026-01-01",
+                    "--end-date",
+                    "2026-01-01",
+                    "--s3-bucket",
+                    bucket,
+                    "--s3-endpoint-url",
+                    "http://127.0.0.1:1",
+                    "--s3-region",
+                    "us-east-1",
+                    "--everef-base-url",
+                    server.base_url,
+                ]
+            )
+            assert bad_s3_exit == 1
+        assert not unused_local.exists()

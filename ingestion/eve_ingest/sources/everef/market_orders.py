@@ -1,156 +1,201 @@
 from __future__ import annotations
 
-import bz2
 import logging
 import re
-import shutil
-from contextlib import contextmanager
-from datetime import UTC, date, datetime
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
-from eve_ingest.ducklake.raw_tables import RawDuckLakeProvenanceTable, RawDuckLakeTable
-from eve_ingest.ducklake.session import SqlSource
-from eve_ingest.publication.prepared_source import PreparedSnapshotSqlSource
-from eve_ingest.publication.runner import run_dataset_pipeline
-from eve_ingest.publication.specs import (
-    AppendSnapshotRows,
-    DatasetPublisherSpec,
-    SourceDateScope,
+from eve_ingest.sources.everef.market_history import build_storage_backend
+from eve_ingest.sources.everef.order_snapshots_client import (
+    EverefOrderSnapshotsClient,
+    ListedOrderSnapshot,
 )
-from eve_ingest.raw_objects import AcquiredRawObject, RawObjectRequest, UpdateMode
-from eve_ingest.sources.everef.discovery import build_listed_objects
+from eve_ingest.sources.everef.order_snapshots_validation import (
+    parse_and_validate_market_orders_archive,
+    parse_snapshot_timestamp,
+    write_order_snapshot_parquet,
+)
+from eve_ingest.storage import (
+    StorageBackend,
+    market_orders_original_key,
+    market_orders_typed_key,
+)
+from eve_ingest.util import iter_dates
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from datetime import date
 
-    from eve_ingest.cli.config import EverefCliConfig
-    from eve_ingest.publication.context import PublishContext
-    from eve_ingest.publication.results import PublishResult
+    from eve_ingest.cli.config import EverefOrderSnapshotsCliConfig
 
 logger = logging.getLogger(__name__)
 
+MARKET_ORDERS_URL_PREFIX = "market-orders/history"
 _SNAPSHOT_RE = re.compile(r'href="[^"]*(market-orders-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.v3\.csv\.bz2)"')
 
-_MARKET_ORDERS_SQL_SCHEMA = """
-{
-    'duration': 'BIGINT',
-    'is_buy_order': 'BOOLEAN',
-    'issued': 'TIMESTAMP',
-    'location_id': 'BIGINT',
-    'min_volume': 'BIGINT',
-    'order_id': 'BIGINT',
-    'price': 'DOUBLE',
-    'range': 'VARCHAR',
-    'system_id': 'BIGINT',
-    'type_id': 'BIGINT',
-    'volume_remain': 'BIGINT',
-    'volume_total': 'BIGINT',
-    'http_last_modified': 'TIMESTAMP',
-    'station_id': 'BIGINT',
-    'region_id': 'BIGINT',
-    'constellation_id': 'BIGINT'
-}
-"""
 
-PUBLISHER_SPEC = DatasetPublisherSpec(
-    dataset_name="market-orders",
-    update_mode=UpdateMode.SNAPSHOT,
-    data_tables=(RawDuckLakeTable.MARKET_ORDERS,),
-    provenance_tables=(RawDuckLakeProvenanceTable.MARKET_ORDERS_OBJECTS,),
-    write_policy=AppendSnapshotRows(),
-    publication_scope=SourceDateScope("market_orders"),
-)
+@dataclass
+class OrderSnapshotSummary:
+    discovered_snapshots: int = 0
+    skipped_snapshots: list[str] = field(default_factory=list)
+    published_snapshots: dict[str, int] = field(default_factory=dict)
+    failed_snapshots: dict[str, str] = field(default_factory=dict)
 
 
-def discover_objects(config: EverefCliConfig) -> list[RawObjectRequest]:
-    return build_listed_objects(
-        config.start_date,
-        config.end_date,
-        url_prefix="market-orders/history",
-        filename_pattern=_SNAPSHOT_RE,
-        identity_key_fn=lambda filename, d: {
-            "source_date": d.isoformat(),
-            "snapshot_time": filename.replace("market-orders-", "").replace(".v3.csv.bz2", ""),
-        },
-    )
+def parse_market_orders_snapshot_time(filename: str) -> str:
+    prefix = "market-orders-"
+    suffix = ".v3.csv.bz2"
+    if not filename.startswith(prefix) or not filename.endswith(suffix):
+        raise ValueError(f"Unexpected Everef market-orders filename: {filename!r}")
+    return filename.removeprefix(prefix).removesuffix(suffix)
 
 
-@contextmanager
-def _decompressed_snapshot_csv(path: str) -> Iterator[str]:
-    with NamedTemporaryFile(suffix=".csv", delete=False) as handle:
-        temp_path = handle.name
-    try:
-        with bz2.open(path, "rb") as source, open(temp_path, "wb") as destination:
-            shutil.copyfileobj(source, destination)
-        yield temp_path
-    finally:
-        Path(temp_path).unlink(missing_ok=True)
+def _process_single_market_orders_snapshot(
+    *,
+    snapshot: ListedOrderSnapshot,
+    storage: StorageBackend,
+    client: EverefOrderSnapshotsClient,
+    scratch_root: Path | None,
+) -> tuple[str, int, bool]:
+    snapshot_time = parse_market_orders_snapshot_time(snapshot.filename)
+    snapshot_ts = parse_snapshot_timestamp(snapshot_time)
+    original_key = market_orders_original_key(snapshot.source_date, snapshot_time)
+    typed_key = market_orders_typed_key(snapshot.source_date, snapshot_time)
+
+    has_original = storage.exists(original_key)
+    has_typed = storage.exists(typed_key)
+    if has_original and has_typed:
+        return snapshot_time, 0, True
+
+    with tempfile.TemporaryDirectory(
+        prefix=f"market-orders-{snapshot_time}-",
+        dir=str(scratch_root) if scratch_root is not None else None,
+    ) as tmp_dir:
+        scratch = Path(tmp_dir)
+        archive_path = scratch / snapshot.filename
+        downloaded = False
+        if has_original:
+            if not storage.read_to_file(original_key, archive_path):
+                client.download_snapshot(snapshot.url, archive_path)
+                downloaded = True
+        else:
+            client.download_snapshot(snapshot.url, archive_path)
+            downloaded = True
+
+        table = parse_and_validate_market_orders_archive(archive_path, snapshot_ts=snapshot_ts)
+        parquet_path = scratch / f"market-orders-{snapshot_time}.parquet"
+        write_order_snapshot_parquet(table, parquet_path)
+
+        if downloaded:
+            storage.write_file(original_key, archive_path)
+        storage.write_file(typed_key, parquet_path)
+
+        logger.info(
+            "Published Everef market-orders snapshot snapshot_time=%s rows=%d downloaded=%s",
+            snapshot_time,
+            table.num_rows,
+            downloaded,
+        )
+        return snapshot_time, table.num_rows, False
 
 
-def publish_one(raw_object: AcquiredRawObject, ctx: PublishContext) -> PublishResult:
-    source_market_date = date.fromisoformat(str(raw_object.identity_key["source_date"]))
-    snapshot_ts = datetime.strptime(str(raw_object.identity_key["snapshot_time"]), "%Y-%m-%d_%H-%M-%S").replace(
-        tzinfo=UTC
-    )
-    source_ref_id = ctx.source_ref_id(
-        source_system="everef", endpoint="market_orders", source_url=raw_object.version.source_url
-    )
-    source_ref_id_sql = ctx.quote_sql_string(source_ref_id)
-    source_market_date_sql = ctx.quote_sql_string(source_market_date.isoformat())
-    snapshot_ts_sql = ctx.quote_sql_string(snapshot_ts.isoformat())
-    with _decompressed_snapshot_csv(raw_object.path) as csv_path:
-        path_sql = ctx.quote_sql_string(csv_path)
-        sql_source = SqlSource(
-            sql=f"""
-            SELECT
-                order_id,
-                type_id,
-                region_id,
-                location_id,
-                system_id,
-                "range" AS range,
-                price,
-                volume_remain,
-                volume_total,
-                min_volume,
-                issued,
-                CAST(NULL AS TIMESTAMP) AS expires,
-                duration,
-                is_buy_order,
-                CAST(NULL AS BIGINT) AS reported_by,
-                http_last_modified,
-                station_id,
-                constellation_id,
-                CAST({source_ref_id_sql} AS VARCHAR) AS source_ref_id,
-                CAST({source_market_date_sql} AS DATE) AS source_market_date,
-                CAST({snapshot_ts_sql} AS TIMESTAMP WITH TIME ZONE) AS snapshot_ts
-            FROM read_csv(
-                {path_sql},
-                auto_detect = false,
-                header = true,
-                columns = {_MARKET_ORDERS_SQL_SCHEMA},
-                timestampformat = '%Y-%m-%dT%H:%M:%SZ'
+def acquire_market_order_snapshots(
+    *,
+    storage: StorageBackend,
+    client: EverefOrderSnapshotsClient,
+    start_date: date,
+    end_date: date,
+    download_workers: int = 4,
+    scratch_root: Path | None = None,
+) -> OrderSnapshotSummary:
+    """Acquire Everef v3 market-order snapshots and publish typed Parquet without DuckLake."""
+    if start_date > end_date:
+        raise ValueError("start_date must be on or before end_date")
+    if download_workers < 1:
+        raise ValueError("download_workers must be at least 1")
+
+    summary = OrderSnapshotSummary()
+    candidates: list[ListedOrderSnapshot] = []
+    for d in iter_dates(start_date, end_date):
+        candidates.extend(
+            client.list_day_snapshots(
+                url_prefix=MARKET_ORDERS_URL_PREFIX,
+                source_date=d,
+                filename_pattern=_SNAPSHOT_RE,
             )
-            """
         )
-        prepared = PreparedSnapshotSqlSource(
-            raw_object=raw_object,
-            source_system="everef",
-            endpoint="market_orders",
-            source_market_date=source_market_date,
-            snapshot_ts=snapshot_ts,
-            table=RawDuckLakeTable.MARKET_ORDERS,
-            sql_source=sql_source,
-        )
-        return ctx.append_snapshot_sql(prepared, source_ref_id=source_ref_id)
+    summary.discovered_snapshots = len(candidates)
 
+    if download_workers == 1 or len(candidates) <= 1:
+        for snapshot in candidates:
+            try:
+                snapshot_id, rows, skipped = _process_single_market_orders_snapshot(
+                    snapshot=snapshot,
+                    storage=storage,
+                    client=client,
+                    scratch_root=scratch_root,
+                )
+                if skipped:
+                    summary.skipped_snapshots.append(snapshot_id)
+                else:
+                    summary.published_snapshots[snapshot_id] = rows
+            except Exception as exc:
+                logger.exception("Failed market-orders snapshot filename=%s url=%s", snapshot.filename, snapshot.url)
+                summary.failed_snapshots[snapshot.filename] = str(exc)
+    else:
+        with ThreadPoolExecutor(max_workers=download_workers) as executor:
+            future_to_snap = {
+                executor.submit(
+                    _process_single_market_orders_snapshot,
+                    snapshot=snapshot,
+                    storage=storage,
+                    client=client,
+                    scratch_root=scratch_root,
+                ): snapshot
+                for snapshot in candidates
+            }
+            for future in as_completed(future_to_snap):
+                snapshot = future_to_snap[future]
+                try:
+                    snapshot_id, rows, skipped = future.result()
+                    if skipped:
+                        summary.skipped_snapshots.append(snapshot_id)
+                    else:
+                        summary.published_snapshots[snapshot_id] = rows
+                except Exception as exc:
+                    logger.exception(
+                        "Failed market-orders snapshot filename=%s url=%s",
+                        snapshot.filename,
+                        snapshot.url,
+                    )
+                    summary.failed_snapshots[snapshot.filename] = str(exc)
 
-def run_pipeline(config: EverefCliConfig) -> int:
-    return run_dataset_pipeline(
-        config=config,
-        spec=PUBLISHER_SPEC,
-        discover_objects=discover_objects,
-        publish_one=publish_one,
+    summary.skipped_snapshots.sort()
+    logger.info(
+        "Everef market-orders summary storage=%s discovered=%d skipped=%d published=%d failed=%d",
+        storage.describe(),
+        summary.discovered_snapshots,
+        len(summary.skipped_snapshots),
+        len(summary.published_snapshots),
+        len(summary.failed_snapshots),
     )
+    return summary
+
+
+def run_pipeline(config: EverefOrderSnapshotsCliConfig) -> int:
+    storage = build_storage_backend(config.storage)
+    with EverefOrderSnapshotsClient(
+        base_url=config.everef_base_url,
+        timeout_seconds=config.http_timeout_seconds,
+        max_retries=config.http_max_retries,
+    ) as client:
+        summary = acquire_market_order_snapshots(
+            storage=storage,
+            client=client,
+            start_date=config.start_date,
+            end_date=config.end_date,
+            download_workers=config.download_workers,
+        )
+    return 1 if summary.failed_snapshots else 0

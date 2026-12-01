@@ -9,6 +9,7 @@ from eve_ingest.cli.config import (
     DuckLakeCliConfig,
     EverefCliConfig,
     EverefMarketHistoryCliConfig,
+    EverefOrderSnapshotsCliConfig,
     EverefReferencesCliConfig,
     RawFilesCliConfig,
     StorageCliConfig,
@@ -125,6 +126,42 @@ def build_raw_files_config(args: argparse.Namespace) -> RawFilesCliConfig:
         raw_root=str(Path(args.data_root) / "raw"),
         raw_ledger_url=args.raw_ledger_url,
         raw_download_workers=raw_download_workers,
+    )
+
+
+def build_everef_order_snapshots_config(args: argparse.Namespace) -> EverefOrderSnapshotsCliConfig:
+    start_date = parse_iso_date(args.start_date, field_name="start_date")
+    end_date = parse_iso_date(args.end_date, field_name="end_date")
+    if start_date > end_date:
+        raise ValueError("start_date must be on or before end_date")
+
+    raw_base_url = getattr(args, "everef_base_url", None)
+    base_url = (
+        str(raw_base_url or os.environ.get("EVE_MARKET_EVEREF_BASE_URL") or DEFAULT_EVEREF_BASE_URL).strip().rstrip("/")
+    )
+    if not base_url.startswith(("http://", "https://")):
+        raise ValueError("everef_base_url must start with http:// or https://")
+
+    download_workers = int(getattr(args, "download_workers", 4))
+    if download_workers < 1:
+        raise ValueError("download_workers must be at least 1")
+
+    http_timeout_seconds = float(getattr(args, "http_timeout_seconds", 30.0))
+    if http_timeout_seconds <= 0:
+        raise ValueError("http_timeout_seconds must be greater than 0")
+
+    http_max_retries = int(getattr(args, "http_max_retries", 3))
+    if http_max_retries < 0:
+        raise ValueError("http_max_retries must be non-negative")
+
+    return EverefOrderSnapshotsCliConfig(
+        storage=build_storage_config(args),
+        everef_base_url=base_url,
+        start_date=start_date,
+        end_date=end_date,
+        download_workers=download_workers,
+        http_timeout_seconds=http_timeout_seconds,
+        http_max_retries=http_max_retries,
     )
 
 

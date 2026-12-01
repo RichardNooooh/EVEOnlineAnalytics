@@ -20,8 +20,9 @@ During startup, `airflow-init` idempotently provisions a 2-slot writer pool
   prefixes (`1 + 1 <= 2`).
 - Curated mart builds acquire **`pool_slots=2`**, making any market or reference
   ingestion mutually exclusive with a mart build (`1 + 2 > 2`).
-- Manual order-snapshot DAGs (`backfill_market_orders`,
-  `backfill_fuzzwork_orders`) run outside `canonical_market_writer`.
+- Order-snapshot ingestion (`eve-ingest everef market-orders` and
+  `eve-ingest everef fuzzwork-orders`) is a manual CLI-only capability and is
+  not exposed in Airflow.
 
 ## One-Week Cutover Check
 
@@ -114,9 +115,9 @@ concurrency rules:
   `backfill_references` each take `pool_slots=1` in the 2-slot
   `canonical_market_writer` pool, they can run concurrently while still
   serializing against `pool_slots=2` mart builds.
-- **Order snapshots:** Trigger `backfill_market_orders` and
-  `backfill_fuzzwork_orders` separately on request; neither is part of the daily
-  refresh, the historical market/reference load, or `canonical_market_writer`.
+- **Order snapshots (CLI-only):** Run `eve-ingest everef market-orders` or
+  `eve-ingest everef fuzzwork-orders` directly via CLI when needed; neither is
+  exposed in Airflow or part of the daily refresh or `canonical_market_writer`.
 
 See the [ingestion guide](../../ingestion/README.md) and
 [transformation guide](../../transformation/README.md) for the job contracts.

@@ -2,146 +2,200 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import UTC, date, datetime
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from eve_ingest.ducklake.raw_tables import RawDuckLakeProvenanceTable, RawDuckLakeTable
-from eve_ingest.ducklake.session import SqlSource
-from eve_ingest.publication.prepared_source import PreparedSnapshotSqlSource
-from eve_ingest.publication.runner import run_dataset_pipeline
-from eve_ingest.publication.specs import (
-    AppendSnapshotRows,
-    DatasetPublisherSpec,
-    SourceDateScope,
+from eve_ingest.sources.everef.market_history import build_storage_backend
+from eve_ingest.sources.everef.market_orders import OrderSnapshotSummary
+from eve_ingest.sources.everef.order_snapshots_client import (
+    EverefOrderSnapshotsClient,
+    ListedOrderSnapshot,
 )
-from eve_ingest.raw_objects import AcquiredRawObject, RawObjectRequest, UpdateMode
-from eve_ingest.sources.everef.discovery import build_listed_objects
+from eve_ingest.sources.everef.order_snapshots_validation import (
+    parse_and_validate_fuzzwork_orders_archive,
+    parse_snapshot_timestamp,
+    write_order_snapshot_parquet,
+)
+from eve_ingest.storage import (
+    StorageBackend,
+    fuzzwork_orders_original_key,
+    fuzzwork_orders_typed_key,
+)
+from eve_ingest.util import iter_dates
 
 if TYPE_CHECKING:
-    from eve_ingest.cli.config import EverefCliConfig
-    from eve_ingest.publication.context import PublishContext
-    from eve_ingest.publication.results import PublishResult
+    from datetime import date
+
+    from eve_ingest.cli.config import EverefOrderSnapshotsCliConfig
 
 logger = logging.getLogger(__name__)
 
+FUZZWORK_ORDERS_URL_PREFIX = "fuzzwork/ordersets"
 _FUZZWORK_RE = re.compile(r'href="[^"]*(fuzzwork-orderset-\d+-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.csv\.gz)"')
 
-PUBLISHER_SPEC = DatasetPublisherSpec(
-    dataset_name="fuzzwork-orders",
-    update_mode=UpdateMode.SNAPSHOT,
-    data_tables=(RawDuckLakeTable.FUZZWORK_ORDERS,),
-    provenance_tables=(RawDuckLakeProvenanceTable.FUZZWORK_ORDERS_OBJECTS,),
-    write_policy=AppendSnapshotRows(),
-    publication_scope=SourceDateScope("fuzzwork_orders"),
-)
 
-_FUZZWORK_COLUMN_NAMES = [
-    "order_id",
-    "type_id",
-    "issued",
-    "is_buy_order",
-    "volume_remain",
-    "volume_total",
-    "min_volume",
-    "price",
-    "location_id",
-    "range",
-    "duration",
-    "region_id",
-    "order_set_id",
-]
-
-_FUZZWORK_SQL_SCHEMA = """
-{
-    'order_id': 'BIGINT',
-    'type_id': 'BIGINT',
-    'issued': 'TIMESTAMP',
-    'is_buy_order': 'BOOLEAN',
-    'volume_remain': 'BIGINT',
-    'volume_total': 'BIGINT',
-    'min_volume': 'BIGINT',
-    'price': 'DOUBLE',
-    'location_id': 'BIGINT',
-    'range': 'VARCHAR',
-    'duration': 'BIGINT',
-    'region_id': 'BIGINT',
-    'order_set_id': 'BIGINT'
-}
-"""
+def parse_fuzzwork_snapshot_identity(filename: str) -> tuple[int, str]:
+    prefix = "fuzzwork-orderset-"
+    suffix = ".csv.gz"
+    if not filename.startswith(prefix) or not filename.endswith(suffix):
+        raise ValueError(f"Unexpected Fuzzwork orders filename: {filename!r}")
+    body = filename.removeprefix(prefix).removesuffix(suffix)
+    order_set_str, snapshot_time = body.split("-", 1)
+    return int(order_set_str), snapshot_time
 
 
-def discover_objects(config: EverefCliConfig) -> list[RawObjectRequest]:
-    return build_listed_objects(
-        config.start_date,
-        config.end_date,
-        url_prefix="fuzzwork/ordersets",
-        filename_pattern=_FUZZWORK_RE,
-        identity_key_fn=_parse_fuzzwork_identity,
-    )
+def _process_single_fuzzwork_snapshot(
+    *,
+    snapshot: ListedOrderSnapshot,
+    storage: StorageBackend,
+    client: EverefOrderSnapshotsClient,
+    scratch_root: Path | None,
+) -> tuple[str, int, bool]:
+    order_set_id, snapshot_time = parse_fuzzwork_snapshot_identity(snapshot.filename)
+    snapshot_ts = parse_snapshot_timestamp(snapshot_time)
+    snapshot_id = f"{order_set_id}-{snapshot_time}"
+    original_key = fuzzwork_orders_original_key(snapshot.source_date, order_set_id, snapshot_time)
+    typed_key = fuzzwork_orders_typed_key(snapshot.source_date, order_set_id, snapshot_time)
 
+    has_original = storage.exists(original_key)
+    has_typed = storage.exists(typed_key)
+    if has_original and has_typed:
+        return snapshot_id, 0, True
 
-def _parse_fuzzwork_identity(filename: str, d: date) -> dict[str, str]:
-    name = filename.removeprefix("fuzzwork-orderset-").removesuffix(".csv.gz")
-    order_set_id, snapshot_time = name.split("-", 1)
-    return {"source_date": d.isoformat(), "order_set_id": order_set_id, "snapshot_time": snapshot_time}
+    with tempfile.TemporaryDirectory(
+        prefix=f"fuzzwork-orders-{snapshot_id}-",
+        dir=str(scratch_root) if scratch_root is not None else None,
+    ) as tmp_dir:
+        scratch = Path(tmp_dir)
+        archive_path = scratch / snapshot.filename
+        downloaded = False
+        if has_original:
+            if not storage.read_to_file(original_key, archive_path):
+                client.download_snapshot(snapshot.url, archive_path)
+                downloaded = True
+        else:
+            client.download_snapshot(snapshot.url, archive_path)
+            downloaded = True
 
-
-def publish_one(raw_object: AcquiredRawObject, ctx: PublishContext) -> PublishResult:
-    source_market_date = date.fromisoformat(str(raw_object.identity_key["source_date"]))
-    snapshot_ts = datetime.strptime(str(raw_object.identity_key["snapshot_time"]), "%Y-%m-%d_%H-%M-%S").replace(
-        tzinfo=UTC
-    )
-    source_ref_id = ctx.source_ref_id(
-        source_system="fuzzwork", endpoint="fuzzwork_orders", source_url=raw_object.version.source_url
-    )
-    path_sql = ctx.quote_sql_string(raw_object.path)
-    source_ref_id_sql = ctx.quote_sql_string(source_ref_id)
-    source_market_date_sql = ctx.quote_sql_string(source_market_date.isoformat())
-    snapshot_ts_sql = ctx.quote_sql_string(snapshot_ts.isoformat())
-    sql_source = SqlSource(
-        sql=f"""
-        SELECT
-            order_id,
-            type_id,
-            issued,
-            is_buy_order,
-            volume_remain,
-            volume_total,
-            min_volume,
-            price,
-            location_id,
-            "range" AS range,
-            duration,
-            region_id,
-            order_set_id,
-            CAST({source_ref_id_sql} AS VARCHAR) AS source_ref_id,
-            CAST({source_market_date_sql} AS DATE) AS source_market_date,
-            CAST({snapshot_ts_sql} AS TIMESTAMP WITH TIME ZONE) AS snapshot_ts
-        FROM read_csv(
-            {path_sql},
-            auto_detect = false,
-            header = false,
-            compression = 'gzip',
-            delim = '\t',
-            columns = {_FUZZWORK_SQL_SCHEMA},
-            timestampformat = '%Y-%m-%dT%H:%M:%SZ'
+        table = parse_and_validate_fuzzwork_orders_archive(
+            archive_path,
+            expected_order_set_id=order_set_id,
+            snapshot_ts=snapshot_ts,
         )
-        """
-    )
-    prepared = PreparedSnapshotSqlSource(
-        raw_object=raw_object,
-        source_system="fuzzwork",
-        endpoint="fuzzwork_orders",
-        source_market_date=source_market_date,
-        snapshot_ts=snapshot_ts,
-        table=RawDuckLakeTable.FUZZWORK_ORDERS,
-        sql_source=sql_source,
-        log_context={"order_set_id": raw_object.identity_key.get("order_set_id")},
-    )
-    return ctx.append_snapshot_sql(prepared, source_ref_id=source_ref_id)
+        parquet_path = scratch / f"fuzzwork-orderset-{snapshot_id}.parquet"
+        write_order_snapshot_parquet(table, parquet_path)
+
+        if downloaded:
+            storage.write_file(original_key, archive_path)
+        storage.write_file(typed_key, parquet_path)
+
+        logger.info(
+            "Published Fuzzwork order-set snapshot order_set_id=%d snapshot_time=%s rows=%d downloaded=%s",
+            order_set_id,
+            snapshot_time,
+            table.num_rows,
+            downloaded,
+        )
+        return snapshot_id, table.num_rows, False
 
 
-def run_pipeline(config: EverefCliConfig) -> int:
-    return run_dataset_pipeline(
-        config=config, spec=PUBLISHER_SPEC, discover_objects=discover_objects, publish_one=publish_one
+def acquire_fuzzwork_order_snapshots(
+    *,
+    storage: StorageBackend,
+    client: EverefOrderSnapshotsClient,
+    start_date: date,
+    end_date: date,
+    download_workers: int = 4,
+    scratch_root: Path | None = None,
+) -> OrderSnapshotSummary:
+    """Acquire archived Fuzzwork order-set snapshots and publish typed Parquet without DuckLake."""
+    if start_date > end_date:
+        raise ValueError("start_date must be on or before end_date")
+    if download_workers < 1:
+        raise ValueError("download_workers must be at least 1")
+
+    summary = OrderSnapshotSummary()
+    candidates: list[ListedOrderSnapshot] = []
+    for d in iter_dates(start_date, end_date):
+        candidates.extend(
+            client.list_day_snapshots(
+                url_prefix=FUZZWORK_ORDERS_URL_PREFIX,
+                source_date=d,
+                filename_pattern=_FUZZWORK_RE,
+            )
+        )
+    summary.discovered_snapshots = len(candidates)
+
+    if download_workers == 1 or len(candidates) <= 1:
+        for snapshot in candidates:
+            try:
+                snapshot_id, rows, skipped = _process_single_fuzzwork_snapshot(
+                    snapshot=snapshot,
+                    storage=storage,
+                    client=client,
+                    scratch_root=scratch_root,
+                )
+                if skipped:
+                    summary.skipped_snapshots.append(snapshot_id)
+                else:
+                    summary.published_snapshots[snapshot_id] = rows
+            except Exception as exc:
+                logger.exception("Failed fuzzwork-orders snapshot filename=%s url=%s", snapshot.filename, snapshot.url)
+                summary.failed_snapshots[snapshot.filename] = str(exc)
+    else:
+        with ThreadPoolExecutor(max_workers=download_workers) as executor:
+            future_to_snap = {
+                executor.submit(
+                    _process_single_fuzzwork_snapshot,
+                    snapshot=snapshot,
+                    storage=storage,
+                    client=client,
+                    scratch_root=scratch_root,
+                ): snapshot
+                for snapshot in candidates
+            }
+            for future in as_completed(future_to_snap):
+                snapshot = future_to_snap[future]
+                try:
+                    snapshot_id, rows, skipped = future.result()
+                    if skipped:
+                        summary.skipped_snapshots.append(snapshot_id)
+                    else:
+                        summary.published_snapshots[snapshot_id] = rows
+                except Exception as exc:
+                    logger.exception(
+                        "Failed fuzzwork-orders snapshot filename=%s url=%s",
+                        snapshot.filename,
+                        snapshot.url,
+                    )
+                    summary.failed_snapshots[snapshot.filename] = str(exc)
+
+    summary.skipped_snapshots.sort()
+    logger.info(
+        "Fuzzwork order-sets summary storage=%s discovered=%d skipped=%d published=%d failed=%d",
+        storage.describe(),
+        summary.discovered_snapshots,
+        len(summary.skipped_snapshots),
+        len(summary.published_snapshots),
+        len(summary.failed_snapshots),
     )
+    return summary
+
+
+def run_pipeline(config: EverefOrderSnapshotsCliConfig) -> int:
+    storage = build_storage_backend(config.storage)
+    with EverefOrderSnapshotsClient(
+        base_url=config.everef_base_url,
+        timeout_seconds=config.http_timeout_seconds,
+        max_retries=config.http_max_retries,
+    ) as client:
+        summary = acquire_fuzzwork_order_snapshots(
+            storage=storage,
+            client=client,
+            start_date=config.start_date,
+            end_date=config.end_date,
+            download_workers=config.download_workers,
+        )
+    return 1 if summary.failed_snapshots else 0
