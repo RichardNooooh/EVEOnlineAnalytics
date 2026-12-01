@@ -3,9 +3,9 @@ version: 2
 models:
   - name: stg_everef_fuzzwork_orders
     description: >-
-      Typed Fuzzwork order-set snapshots archived by Everef, at (source_ref_id,
-      order_id) grain. Preserves observations across snapshots and renames range
-      to order_range. Built as a scratch view over idempotently appended raw objects.
+      Typed Fuzzwork order-set snapshots archived by Everef, at
+      (order_set_id, snapshot_ts, order_id) grain. Preserves observations
+      across snapshots and renames range to order_range.
     columns:
       - name: order_id
         data_type: bigint
@@ -32,29 +32,24 @@ models:
         description: True for buy orders, false for sell orders.
         tests:
           - not_null
-      - name: source_market_date
+      - name: source_date
         data_type: date
-        description: Source file market date captured during ingestion.
-        tests:
-          - not_null
-      - name: source_ref_id
-        data_type: varchar
-        description: Deterministic source-object hash linking to raw_fuzzwork_orders_objects; excludes file content.
+        description: Archive source date Hive partition.
         tests:
           - not_null
       - name: snapshot_ts
         data_type: timestamp with time zone
-        description: UTC snapshot instant derived from the archive identity, not the order issue time.
+        description: UTC snapshot instant derived from the archive filename, not the order issue time.
         tests:
           - not_null
       - name: order_set_id
         data_type: bigint
-        description: Fuzzwork order-set identifier.
+        description: Fuzzwork upstream scrape batch identifier.
         tests:
           - not_null
       - name: issued
-        data_type: timestamp
-        description: Timestamp when the order was issued.
+        data_type: timestamp with time zone
+        description: Timestamp when the order was issued in UTC.
         tests:
           - not_null
       - name: volume_remain

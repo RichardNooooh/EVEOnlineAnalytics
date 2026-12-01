@@ -192,9 +192,6 @@ def _run_dbt_build(
     env.update(
         {
             "DBT_DUCKDB_PATH": str(work_db),
-            "DBT_DUCKLAKE_ALIAS": work_db.stem,
-            "CURATED_DUCKLAKE_ALIAS": work_db.stem,
-            "CURATED_DUCKLAKE_SCHEMA": "curated",
             "DBT_THREADS": str(threads),
             "DBT_TARGET_PATH": str(scratch_dir / "target"),
             "DBT_LOG_PATH": str(scratch_dir / "logs"),

@@ -2,7 +2,7 @@ with source as (
   select
     cast(order_id as bigint) as order_id,
     cast(type_id as bigint) as type_id,
-    cast(issued as timestamp) as issued,
+    cast(issued as timestamp with time zone) as issued,
     cast(is_buy_order as boolean) as is_buy_order,
     cast(volume_remain as bigint) as volume_remain,
     cast(volume_total as bigint) as volume_total,
@@ -13,8 +13,7 @@ with source as (
     cast(duration as bigint) as duration,
     cast(region_id as bigint) as region_id,
     cast(order_set_id as bigint) as order_set_id,
-    cast(source_ref_id as varchar) as source_ref_id,
-    cast(source_market_date as date) as source_market_date,
+    cast(source_date as date) as source_date,
     cast(snapshot_ts as timestamp with time zone) as snapshot_ts
   from {{ source('everef', 'raw_fuzzwork_orders') }}
 )
@@ -33,7 +32,6 @@ select
   duration,
   region_id,
   order_set_id,
-  source_ref_id,
-  source_market_date,
+  source_date,
   snapshot_ts
 from source
