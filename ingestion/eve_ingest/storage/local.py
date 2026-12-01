@@ -43,6 +43,15 @@ class LocalFilesystemStorage:
         except FileNotFoundError:
             return None
 
+    def read_to_file(self, key: str, dest_path: Path) -> bool:
+        target = self.resolve_path(key)
+        if not target.is_file():
+            return False
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("rb") as src, dest_path.open("wb") as dst:
+            shutil.copyfileobj(src, dst, length=_COPY_CHUNK_BYTES)
+        return True
+
     def exists(self, key: str) -> bool:
         return self.resolve_path(key).is_file()
 

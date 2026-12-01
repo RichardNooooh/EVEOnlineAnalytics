@@ -150,7 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     everef_references_parser = everef_subparsers.add_parser(
         "references",
-        help="Acquire dated Everef reference-data archives.",
+        help="Acquire dated Everef reference-data archives and publish typed Parquet.",
         conflict_handler="resolve",
         parents=[
             shared_parents["parquet_storage"],
@@ -170,14 +170,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Backfill all available dated reference archives in the selected range.",
     )
     everef_references_parser.add_argument(
+        "--replay-originals",
+        action="store_true",
+        default=False,
+        help=(
+            "Project typed reference Parquet offline from already-retained originals listed in "
+            "state/everef/reference-data/archives.json without making HTTP requests to Everef."
+        ),
+    )
+    everef_references_parser.add_argument(
         "--start-date",
         default=None,
-        help="Inclusive YYYY-MM-DD start date for --history (defaults to 2023-04-29).",
+        help="Inclusive YYYY-MM-DD start date for --history (defaults to 2023-04-29) or --replay-originals.",
     )
     everef_references_parser.add_argument(
         "--end-date",
         default=None,
-        help="Optional inclusive YYYY-MM-DD end date for --history (blank means unbounded).",
+        help="Optional inclusive YYYY-MM-DD end date for --history or --replay-originals (blank means unbounded).",
     )
     everef_references_parser.add_argument(
         "--download-workers",

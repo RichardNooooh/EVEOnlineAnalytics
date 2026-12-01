@@ -69,41 +69,55 @@ Expected contract elements:
 
 ## Reference Data
 
-Use the latest accepted full extract for ordinary dimensions such as item
-names, regions, groups, categories, market groups, and current `published` flags.
-Natural keys include `type_id`, `region_id`, `group_id`, `category_id`, and
-`market_group_id`. A backfilled older extract must not replace the current
-dimensions.
+Use the latest accepted complete extract (pointed to atomically by
+`typed/everef/reference-data/latest.json`) for ordinary dimensions: `types`,
+`regions`, `groups`, `categories`, `market_groups`, and `meta_groups`, plus
+current `published` flags. Natural keys are `type_id`, `region_id`, `group_id`,
+`category_id`, `market_group_id`, and `meta_group_id`. A backfilled older
+extract never replaces `latest.json` or current dimensions. `types.category_id`
+is nullable for 2023 archive compatibility, and unreleased Hoboleaks
+null-`type_id` `type_materials`-only stubs are filtered and logged during
+projection. Empirical validation across all 907 historical archives
+(`2023-04-29` – `2026-10-30`) is recorded in
+[`experiments/everef/reference_data_exploration.py`](../experiments/everef/reference_data_exploration.py).
 
 ### Manufacturing and publication history
 
 Retain the available unified Everef extracts starting **2023-04-29**. Each
-distinct extract has a content hash and a build time from the vendor when
-available, or the dated source archive label when that is all that is known.
-Keep fetch events in Airflow logs. Source dates refer to extracts, not verified
-in-game effective dates; missing extracts are not fabricated observations.
+distinct extract is indexed in `typed/everef/reference-data/extracts.parquet`
+with its `archive_date`, outer `.tar.xz` `extract_hash`, `source_build_time`
+when available (`time_basis = "build_time"`), or `archive_date` fallback
+(`time_basis = "archive_date"`), completeness flag (`is_complete`), and
+canonical core hashes (`manufacturing_hash`, `type_publication_hash`,
+`group_publication_hash`). Keep fetch events in Airflow logs. Source dates
+refer to extracts, not verified in-game effective dates; missing extracts are
+not fabricated observations.
 
 #### Early 2023 archive member coverage
 
-Upstream Everef unified archives added member files incrementally during 2023.
-Raw acquisition retains all available archives from **2023-04-29** onward
-without skipping partial early builds:
+Upstream Everef unified archives added member files incrementally during 2023
+(strictly monotonic — no tracked member ever disappeared after debuting, aside
+from a single-day `2024-06-12` empty `meta_groups.json = {}` build glitch that
+the validator rejects for `latest`). Raw acquisition and historical projection
+retain all available archives from **2023-04-29** onward without skipping
+partial early builds:
 
 | Archive dates (2023) | Observed core members present | Notable absent members |
 |---|---|---|
-| `2023-04-29` | `types.json` | No `meta.json`, `groups.json`, `categories.json`, `market_groups.json`, `blueprints.json`, or `regions.json` |
-| `2023-04-30` – `2023-05-26` | `types.json`, `meta.json` (plus `dogma_attributes.json` on `05-26`) | No `groups.json`, `categories.json`, `market_groups.json`, `blueprints.json`, or `regions.json` |
-| `2023-05-29` – `2023-06-17` | `types.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta.json` | No `blueprints.json` or `regions.json` |
-| `2023-06-18` – early Oct 2023 | Adds `blueprints.json` alongside `types.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta.json` | No `regions.json` |
-| Late Oct 2023 onward | All five ordinary dimensions (`types`, `groups`, `categories`, `market_groups`, `regions`) plus `blueprints.json` and `meta.json` | Complete core member set |
+| `2023-04-29` | `types.json` | No `meta.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta_groups.json`, `blueprints.json`, or `regions.json` |
+| `2023-04-30` – `2023-05-26` | `types.json`, `meta.json` (plus `dogma_attributes.json` on `05-26`) | No `groups.json`, `categories.json`, `market_groups.json`, `meta_groups.json`, `blueprints.json`, or `regions.json` |
+| `2023-05-29` – `2023-06-10` | `types.json`, `groups.json`, `categories.json`, `market_groups.json`, `meta.json` | No `meta_groups.json`, `blueprints.json`, or `regions.json` |
+| `2023-06-11` – `2023-06-17` | Adds `meta_groups.json` | No `blueprints.json` or `regions.json` |
+| `2023-06-18` – `2023-10-01` | Adds `blueprints.json` | No `regions.json` |
+| `2023-10-02` onward | All six ordinary dimensions (`types`, `groups`, `categories`, `market_groups`, `meta_groups`, `regions`) plus `blueprints.json` and `meta.json` | Complete 7-member core set |
 
 | Typed history | Grain within one extract | Contents |
 |---|---|---|
-| Manufacturing activities | Blueprint type and activity | Manufacturing activity identity; an activity can lack a materials or products list |
-| Materials | Blueprint type, activity, material type | Base quantity consumed per run |
-| Products | Blueprint type, activity, product type | Base quantity produced per run |
-| Item publication status | Item type | Source `published` flag and inventory group |
-| Inventory group publication status | Inventory group | Source `published` flag |
+| Manufacturing activities | `(blueprint_type_id, activity)` | Manufacturing-only (`activity = "manufacturing"`), `max_production_limit`, `manufacturing_time`, `material_count`, `product_count`; preserves 0-material and 0-product manufacturing activities while omitting non-manufacturing-only blueprints (e.g., reaction/invention) |
+| Materials | `(blueprint_type_id, activity, material_type_id)` | Positive base `quantity` consumed per run |
+| Products | `(blueprint_type_id, activity, product_type_id)` | Positive base `quantity` produced per run |
+| Item publication status | `type_id` | Source `group_id` and non-null `published` boolean |
+| Inventory group publication status | `group_id` | Non-null `published` boolean |
 
 Keep explicit false flags distinct from a type or group absent from an extract.
 Select one full extract before joining recipes and publication flags, and keep

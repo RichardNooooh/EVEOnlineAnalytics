@@ -61,15 +61,47 @@ concurrency rules:
   ```
 - **Current reference archive sync:** Trigger `sync_references` (or run
   `eve-ingest everef references --local --data-root .local/data`) to resolve the
-  newest dated archive in Everef's `/reference-data/history/` index, skipping
-  re-download when that date and `etag` are already retained.
+  newest dated archive in Everef's `/reference-data/history/` index, publish all
+  6 current dimensions (`types`, `regions`, `groups`, `categories`,
+  `market_groups`, `meta_groups`) and same-extract manufacturing & publication
+  status behind `typed/everef/reference-data/latest.json`, and skip re-download
+  when that archive date, `etag`, and typed outputs are already present.
 - **Full reference archive history (from `2023-04-29`):** Trigger
   `backfill_references` with `start_date=2023-04-29` and blank `end_date` (or
   run `eve-ingest everef references --history --start-date 2023-04-29 --local --data-root .local/data`).
-  This retains all available dated archives—including pre-`2023-06-18` partial
-  extracts—at `originals/everef/reference-data/{YYYY-MM-DD}.tar.xz` and indexes
-  metadata (including SHA-256 `extract_hash`) in
-  `state/everef/reference-data/archives.json`.
+  This retains all available dated archives—including pre-`2023-10-02` partial
+  extracts—at `originals/everef/reference-data/{YYYY-MM-DD}.tar.xz`, indexes
+  them in `state/everef/reference-data/archives.json` and
+  `typed/everef/reference-data/extracts.parquet`, and publishes deduplicated
+  Hive-partitioned manufacturing and publication-status Parquet without rolling
+  back `latest.json`.
+- **Offline replay of retained originals (`--replay-originals`):** When
+  compressed `.tar.xz` originals are already retained in S3 or `--local` storage
+  (indexed in `state/everef/reference-data/archives.json`), run:
+  ```bash
+  eve-ingest everef references --replay-originals --local --data-root .local/data
+  ```
+  (optionally bounded with `--start-date` / `--end-date`). Unlike normal
+  auto-convergence, `--replay-originals` makes **zero HTTP requests** to Everef.
+  Use it to rebuild typed Parquet completely offline after schema/projection
+  changes or to project already-downloaded local archives without pulling newer
+  upstream dates.
+- **Standalone DuckDB inspection of published references:**
+  - Read current dimensions from `typed/everef/reference-data/latest.json`
+    (`dimensions.types`, `dimensions.meta_groups`, etc.).
+  - Query historical recipes or publication reversals across dates in pure SQL
+    using `extracts.parquet` and Hive-partitioned history directories:
+    ```sql
+    SELECT e.archive_date, m.blueprint_type_id, m.material_type_id, m.quantity
+    FROM read_parquet('.local/data/typed/everef/reference-data/extracts.parquet') e
+    JOIN read_parquet(
+        '.local/data/typed/everef/reference-data/history/manufacturing/manufacturing_hash=*/materials.parquet',
+        hive_partitioning = true
+    ) m USING (manufacturing_hash)
+    WHERE e.archive_date IN (DATE '2024-09-18', DATE '2024-09-19')
+      AND m.blueprint_type_id = 687
+    ORDER BY e.archive_date, m.material_type_id;
+    ```
 - **Parallel backfills:** Because `backfill_market_history` and
   `backfill_references` each take `pool_slots=1` in the 2-slot
   `canonical_market_writer` pool, they can run concurrently while still

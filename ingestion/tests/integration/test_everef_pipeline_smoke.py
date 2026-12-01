@@ -279,12 +279,18 @@ def test_fuzzwork_orders_pipeline_smoke(
 def test_references_pipeline_smoke(tmp_path: Path) -> None:
     import hashlib
 
-    from eve_ingest.storage import REFERENCE_ARCHIVES_INDEX_KEY, reference_original_key
-    from tests.sources.everef.test_references import EverefReferenceFixtureServer
+    from eve_ingest.storage import (
+        REFERENCE_ARCHIVES_INDEX_KEY,
+        REFERENCE_EXTRACTS_INDEX_KEY,
+        REFERENCE_LATEST_MANIFEST_KEY,
+        reference_original_key,
+    )
+    from tests.sources.everef.test_references import (
+        EverefReferenceFixtureServer,
+        make_complete_reference_tar_xz,
+    )
 
-    archive_path = tmp_path / "reference-data-2026-11-26.tar.xz"
-    _write_reference_archive(archive_path)
-    payload = archive_path.read_bytes()
+    payload = make_complete_reference_tar_xz(build_time=None)
     expected_hash = hashlib.sha256(payload).hexdigest()
     data_root = tmp_path / "parquet-root"
 
@@ -311,7 +317,8 @@ def test_references_pipeline_smoke(tmp_path: Path) -> None:
         assert reference_data.run_pipeline(config) == 0
 
     assert (data_root / reference_original_key(date(2026, 11, 26))).read_bytes() == payload
+    assert (data_root / REFERENCE_LATEST_MANIFEST_KEY).is_file()
+    assert (data_root / REFERENCE_EXTRACTS_INDEX_KEY).is_file()
     index = json.loads((data_root / REFERENCE_ARCHIVES_INDEX_KEY).read_text(encoding="utf-8"))
     assert index["archives"]["2026-11-26"]["extract_hash"] == expected_hash
-    assert index["archives"]["2026-11-26"]["members"] == ["market_groups.json", "types.json"]
     assert index["archives"]["2026-11-26"]["time_basis"] == "archive_date"

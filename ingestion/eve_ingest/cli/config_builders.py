@@ -130,6 +130,10 @@ def build_raw_files_config(args: argparse.Namespace) -> RawFilesCliConfig:
 
 def build_everef_references_config(args: argparse.Namespace) -> EverefReferencesCliConfig:
     history = bool(getattr(args, "history", False))
+    replay_originals = bool(getattr(args, "replay_originals", False))
+    if history and replay_originals:
+        raise ValueError("--history and --replay-originals cannot be used together")
+
     raw_start_date = getattr(args, "start_date", None)
     raw_end_date = getattr(args, "end_date", None)
     start_date_text = raw_start_date.strip() or None if isinstance(raw_start_date, str) else raw_start_date
@@ -144,11 +148,16 @@ def build_everef_references_config(args: argparse.Namespace) -> EverefReferences
         end_date = parse_iso_date(end_date_text, field_name="end_date") if end_date_text is not None else None
         if end_date is not None and start_date > end_date:
             raise ValueError("start_date must be on or before end_date")
+    elif replay_originals:
+        start_date = parse_iso_date(start_date_text, field_name="start_date") if start_date_text is not None else None
+        end_date = parse_iso_date(end_date_text, field_name="end_date") if end_date_text is not None else None
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise ValueError("start_date must be on or before end_date")
     else:
         if start_date_text is not None:
-            raise ValueError("--start-date requires --history")
+            raise ValueError("--start-date requires --history or --replay-originals")
         if end_date_text is not None:
-            raise ValueError("--end-date requires --history")
+            raise ValueError("--end-date requires --history or --replay-originals")
         start_date = None
         end_date = None
 
@@ -175,6 +184,7 @@ def build_everef_references_config(args: argparse.Namespace) -> EverefReferences
         storage=build_storage_config(args),
         everef_base_url=base_url,
         history=history,
+        replay_originals=replay_originals,
         start_date=start_date,
         end_date=end_date,
         download_workers=download_workers,

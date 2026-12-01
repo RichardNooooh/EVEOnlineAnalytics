@@ -558,6 +558,7 @@ def test_references_defaults_to_s3_latest_mode(monkeypatch: pytest.MonkeyPatch) 
     assert config.storage.data_root is None
     assert config.everef_base_url == DEFAULT_EVEREF_BASE_URL
     assert config.history is False
+    assert config.replay_originals is False
     assert config.start_date is None
     assert config.end_date is None
     assert config.download_workers == 1
@@ -638,8 +639,44 @@ def test_references_blank_end_date_allowed_without_history(monkeypatch: pytest.M
     config = build_everef_references_config(args)
 
     assert config.history is False
+    assert config.replay_originals is False
     assert config.start_date is None
     assert config.end_date is None
+
+
+def test_references_replay_originals_with_optional_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import date
+
+    from eve_ingest.cli.config_builders import build_everef_references_config
+
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    unbounded = build_everef_references_config(
+        parser.parse_args(["everef", "references", "--replay-originals", "--local"])
+    )
+    assert unbounded.replay_originals is True
+    assert unbounded.history is False
+    assert unbounded.start_date is None
+    assert unbounded.end_date is None
+
+    bounded = build_everef_references_config(
+        parser.parse_args(
+            [
+                "everef",
+                "references",
+                "--replay-originals",
+                "--start-date",
+                "2023-04-29",
+                "--end-date",
+                "2024-12-31",
+                "--local",
+            ]
+        )
+    )
+    assert bounded.replay_originals is True
+    assert bounded.start_date == date(2023, 4, 29)
+    assert bounded.end_date == date(2024, 12, 31)
 
 
 @pytest.mark.parametrize(
@@ -654,12 +691,16 @@ def test_references_blank_end_date_allowed_without_history(monkeypatch: pytest.M
             "--s3-bucket cannot be combined with --local",
         ),
         (
+            ["everef", "references", "--history", "--replay-originals", "--local"],
+            "--history and --replay-originals cannot be used together",
+        ),
+        (
             ["everef", "references", "--start-date", "2023-04-29", "--local"],
-            "--start-date requires --history",
+            "--start-date requires --history or --replay-originals",
         ),
         (
             ["everef", "references", "--end-date", "2026-01-01", "--local"],
-            "--end-date requires --history",
+            "--end-date requires --history or --replay-originals",
         ),
         (
             ["everef", "references", "--history", "--start-date", "2025-13-01", "--local"],

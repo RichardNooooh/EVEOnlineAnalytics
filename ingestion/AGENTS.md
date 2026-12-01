@@ -15,10 +15,17 @@ rules, `../docs/storage_layout.md` for durable state, and
   smaller replacement. See `../docs/data_lifecycle.md#market-history` for seeded-original
   and retry rules.
 - **Everef references:** Sync the newest dated archive from `/reference-data/history/`
-  (skipping unchanged `date`/`etag`) and backfill all available dated extracts from
-  `2023-04-29` onward, retaining pre-`2023-06-18` partial extracts. Index retained
-  archives in `state/everef/reference-data/archives.json` only after durable storage;
-  keep fetch events in Airflow logs. See `../docs/data_lifecycle.md#reference-extracts`.
+  (skipping unchanged `date`/`etag` when typed Parquet is already published) and
+  backfill all available dated extracts from `2023-04-29` onward, retaining
+  pre-`2023-10-02` partial extracts. Publish 6 current dimensions (`types`,
+  `regions`, `groups`, `categories`, `market_groups`, `meta_groups`) and
+  same-extract manufacturing/publication tables atomically behind
+  `typed/everef/reference-data/latest.json`, and deduplicated Hive-partitioned
+  historical tables indexed by `typed/everef/reference-data/extracts.parquet`.
+  Reject empty core members for `latest`, filter null-`type_id` Hoboleaks stubs
+  with warnings, enforce monotonic `latest.json`, and support offline
+  `--replay-originals` over retained `originals/`. See
+  `../docs/data_lifecycle.md#reference-extracts`.
 - **Order snapshots:** Everef market orders and Fuzzwork order sets are separate
   manual jobs. Preserve observations by snapshot; replay must not duplicate rows.
 - **ESI:** Not implemented. Market history `average` means VWAP. If adding ESI

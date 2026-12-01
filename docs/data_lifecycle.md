@@ -64,10 +64,43 @@ contract; it would not detect same-count edits. See the
   embeds a per-build timestamp, outer `.tar.xz` hashes are unique per build even
   when member data is unchanged — and update
   `state/everef/reference-data/archives.json` (which records each archive's
-  SHA-256 `extract_hash`) only after the original is durably stored. Typed
-  reference dimension and historical manufacturing/publication-status Parquet
-  projections follow exploration of the retained archives and remain aligned to
-  whole extract identities when published.
+  SHA-256 `extract_hash`) only after the original is durably stored.
+- Project each archive to typed Parquet in job-local scratch with strict
+  validation:
+  - Filter and log unreleased Hoboleaks null-`type_id` stub entries in
+    `types.json` (`{"type_materials": ...}`) rather than failing on upstream
+    pre-release stubs; fail on malformed non-stub records, duplicate primary
+    IDs, missing/non-boolean `published` flags, or non-positive manufacturing
+    quantities.
+  - Require all seven tracked members (`types`, `regions`, `groups`,
+    `categories`, `market_groups`, `meta_groups`, `blueprints`) to be present
+    **and non-empty** (`is_complete = true`) before an extract can promote
+    `latest.json`. This prevents empty upstream glitches (such as Everef's
+    `2024-06-12` empty `meta_groups.json`) or pre-`2023-10-02` partial builds
+    from displacing current dimensions. Daily sync (`everef references`) fails
+    without changing `latest.json` if the newest archive is incomplete;
+    historical backfill (`--history`) and offline replay (`--replay-originals`)
+    still publish valid historical tables for partial extracts.
+  - Deduplicate historical manufacturing (`activities`, `materials`, `products`)
+    and type/group publication-status snapshots by canonical core SHA-256 hash
+    under Hive-partitioned `history/` directories, update
+    `typed/everef/reference-data/extracts.parquet`, and write
+    `typed/everef/reference-data/latest.json` **last** only after all 6 current
+    dimension files and 5 same-extract historical files succeed.
+  - Guard `latest.json` monotonically by `(archive_date, source_build_time)`:
+    backfilling an older complete extract after a newer one populates
+    `history/` and `extracts.parquet` without writing superseded `dimensions/`
+    files or rolling back `latest.json`.
+- **Auto-convergence vs. offline `--replay-originals`:** During normal
+  `everef references` / `--history` runs, an archive whose `archive_date`,
+  `etag`, and retained original already exist skips the `.tar.xz` HTTP download
+  and automatically projects missing typed Parquet from `originals/`. Passing
+  `--replay-originals` performs **zero HTTP requests** to Everef, reading
+  `state/everef/reference-data/archives.json` (with optional `--start-date` /
+  `--end-date`) and projecting directly from retained `originals/`. Use
+  `--replay-originals` for offline rebuilds after schema/projection updates or
+  local-only projection of already-downloaded archives without pulling newer
+  upstream dates.
 - Keep `source_build_time` from `meta.json` when present
   (`time_basis = "build_time"`). When `meta.json` or `build_time` is absent,
   record the dated vendor archive label (`archive_date`,

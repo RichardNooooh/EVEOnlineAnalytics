@@ -30,6 +30,10 @@ class StorageBackend(Protocol):
         """Return object contents, or None when the object does not exist."""
         ...
 
+    def read_to_file(self, key: str, dest_path: Path) -> bool:
+        """Stream object contents to dest_path. Return False if the object does not exist."""
+        ...
+
     def write_bytes(self, key: str, data: bytes) -> None:
         """Publish an object atomically from in-memory bytes."""
         ...

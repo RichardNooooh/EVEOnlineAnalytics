@@ -81,6 +81,17 @@ class S3Storage:
         with closing(response["Body"]) as body:
             return bytes(body.read())
 
+    def read_to_file(self, key: str, dest_path: Path) -> bool:
+        obj_key = self.object_key(key)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._client.download_file(self._bucket, obj_key, str(dest_path))
+        except ClientError as exc:
+            if _is_not_found_error(exc):
+                return False
+            raise
+        return True
+
     def exists(self, key: str) -> bool:
         obj_key = self.object_key(key)
         try:

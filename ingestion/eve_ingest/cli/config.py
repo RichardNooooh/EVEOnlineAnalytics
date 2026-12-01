@@ -66,6 +66,7 @@ class EverefReferencesCliConfig:
     storage: StorageCliConfig
     everef_base_url: str
     history: bool = False
+    replay_originals: bool = False
     start_date: date | None = None
     end_date: date | None = None
     download_workers: int = 1

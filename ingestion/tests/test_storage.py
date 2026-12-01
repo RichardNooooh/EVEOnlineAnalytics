@@ -10,12 +10,18 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from eve_ingest.storage import (
     MARKET_HISTORY_ACCEPTED_COUNTS_KEY,
     REFERENCE_ARCHIVES_INDEX_KEY,
+    REFERENCE_EXTRACTS_INDEX_KEY,
+    REFERENCE_LATEST_MANIFEST_KEY,
     LocalFilesystemStorage,
     S3Storage,
     market_history_original_key,
     market_history_typed_key,
     normalize_storage_key,
+    reference_dimension_key,
+    reference_group_publication_key,
+    reference_manufacturing_key,
     reference_original_key,
+    reference_type_publication_key,
 )
 
 
@@ -63,10 +69,39 @@ def test_reference_layout_keys() -> None:
     from datetime import date
 
     d = date(2023, 4, 29)
+    digest = "a" * 64
     assert REFERENCE_ARCHIVES_INDEX_KEY == "state/everef/reference-data/archives.json"
+    assert REFERENCE_LATEST_MANIFEST_KEY == "typed/everef/reference-data/latest.json"
+    assert REFERENCE_EXTRACTS_INDEX_KEY == "typed/everef/reference-data/extracts.parquet"
     assert reference_original_key(d) == "originals/everef/reference-data/2023-04-29.tar.xz"
+    assert reference_dimension_key(digest, "types") == f"typed/everef/reference-data/dimensions/{digest}/types.parquet"
+    assert (
+        reference_dimension_key(digest, "meta_groups")
+        == f"typed/everef/reference-data/dimensions/{digest}/meta_groups.parquet"
+    )
+    assert (
+        reference_manufacturing_key(digest, "materials")
+        == f"typed/everef/reference-data/history/manufacturing/manufacturing_hash={digest}/materials.parquet"
+    )
+    assert (
+        reference_type_publication_key(digest)
+        == f"typed/everef/reference-data/history/type_publication_status/type_publication_hash={digest}/data.parquet"
+    )
+    assert (
+        reference_group_publication_key(digest)
+        == f"typed/everef/reference-data/history/group_publication_status/group_publication_hash={digest}/data.parquet"
+    )
     assert normalize_storage_key(REFERENCE_ARCHIVES_INDEX_KEY) == REFERENCE_ARCHIVES_INDEX_KEY
+    assert normalize_storage_key(REFERENCE_LATEST_MANIFEST_KEY) == REFERENCE_LATEST_MANIFEST_KEY
+    assert normalize_storage_key(REFERENCE_EXTRACTS_INDEX_KEY) == REFERENCE_EXTRACTS_INDEX_KEY
     assert normalize_storage_key(reference_original_key(d)) == "originals/everef/reference-data/2023-04-29.tar.xz"
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        reference_dimension_key("not-a-hash", "types")
+    with pytest.raises(ValueError, match="Unsupported reference dimension"):
+        reference_dimension_key(digest, "planets")
+    with pytest.raises(ValueError, match="Unsupported manufacturing table"):
+        reference_manufacturing_key(digest, "invention")
 
 
 class TestLocalFilesystemStorage:
@@ -154,6 +189,16 @@ class TestLocalFilesystemStorage:
         storage.write_bytes(MARKET_HISTORY_ACCEPTED_COUNTS_KEY, b"{}\n")
         assert storage.read_bytes(MARKET_HISTORY_ACCEPTED_COUNTS_KEY) == b"{}\n"
 
+    def test_read_to_file_streams_existing_and_returns_false_when_missing(self, tmp_path: Path) -> None:
+        storage = LocalFilesystemStorage(tmp_path / "data")
+        dest = tmp_path / "out" / "streamed.bin"
+        assert storage.read_to_file("originals/everef/reference-data/2026-01-01.tar.xz", dest) is False
+        assert not dest.exists()
+
+        storage.write_bytes("originals/everef/reference-data/2026-01-01.tar.xz", b"archive-payload")
+        assert storage.read_to_file("originals/everef/reference-data/2026-01-01.tar.xz", dest) is True
+        assert dest.read_bytes() == b"archive-payload"
+
 
 class TestS3Storage:
     def test_rejects_empty_bucket(self) -> None:
@@ -203,8 +248,14 @@ class TestS3Storage:
                 raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
             return {"Body": io.BytesIO(objects[(Bucket, Key)])}
 
+        def download_file(bucket: str, key: str, filename: str) -> None:
+            if (bucket, key) not in objects:
+                raise ClientError({"Error": {"Code": "404", "Message": "Not Found"}}, "HeadObject")
+            Path(filename).write_bytes(objects[(bucket, key)])
+
         client.upload_file.side_effect = upload_file
         client.get_object.side_effect = get_object
+        client.download_file.side_effect = download_file
 
         storage = S3Storage(bucket="test-bucket", prefix="run-1", client=client)
         src = tmp_path / "sample.parquet"
@@ -215,6 +266,11 @@ class TestS3Storage:
 
         assert storage.read_bytes("typed/everef/market-history/2026-01-01.parquet") == b"parquet-bytes"
         assert storage.read_bytes(MARKET_HISTORY_ACCEPTED_COUNTS_KEY) == b'{"2026-01-01": 1}\n'
+
+        dest = tmp_path / "downloaded.parquet"
+        assert storage.read_to_file("typed/everef/market-history/2026-01-01.parquet", dest) is True
+        assert dest.read_bytes() == b"parquet-bytes"
+        assert storage.read_to_file("typed/everef/market-history/2099-01-01.parquet", tmp_path / "missing.bin") is False
 
     def test_write_failure_propagates_without_local_fallback(self, tmp_path: Path) -> None:
         client = MagicMock()
