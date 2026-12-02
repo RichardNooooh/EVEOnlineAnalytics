@@ -91,3 +91,87 @@ models:
       - name: name_en
         data_type: varchar
         description: English inventory category name.
+
+  - name: int_manufacturing_state_spans
+    description: >-
+      Contiguous effective-dated validity spans for deduplicated manufacturing
+      blueprint states derived from stg_everef_ref_extracts. Each span maps a
+      manufacturing_hash to [valid_from_date, valid_to_date], with valid_to_date
+      null for the currently active span.
+    columns:
+      - name: span_id
+        data_type: bigint
+        description: Monotonic contiguous state-span identifier ordered by valid_from_date.
+        tests:
+          - not_null
+          - unique
+      - name: manufacturing_hash
+        data_type: varchar
+        description: Content hash identifying the deduplicated manufacturing blueprint state.
+        tests:
+          - not_null
+      - name: valid_from_date
+        data_type: date
+        description: First archive_date on which this manufacturing_hash took effect.
+        tests:
+          - not_null
+          - unique
+      - name: valid_to_date
+        data_type: date
+        description: Inclusive end date before the next span begins; null for the current span.
+      - name: last_observed_archive_date
+        data_type: date
+        description: Most recent archive_date observed within this contiguous span.
+        tests:
+          - not_null
+      - name: extract_count
+        data_type: bigint
+        description: Number of dated reference extracts observed in this span.
+        tests:
+          - not_null
+
+  - name: int_blueprint_manufacturing_recipes
+    description: >-
+      Normalized bill-of-materials recipes for manufacturing blueprints across all
+      content-addressed manufacturing_hash versions, at
+      (manufacturing_hash, blueprint_type_id, material_type_id) grain.
+    columns:
+      - name: manufacturing_hash
+        data_type: varchar
+        description: Content hash identifying the blueprint state version.
+        tests:
+          - not_null
+      - name: blueprint_type_id
+        data_type: bigint
+        description: Blueprint item type identifier.
+        tests:
+          - not_null
+      - name: product_type_id
+        data_type: bigint
+        description: Output product item type identifier.
+        tests:
+          - not_null
+      - name: product_quantity
+        data_type: bigint
+        description: Units of product_type_id produced per manufacturing run.
+        tests:
+          - not_null
+      - name: material_type_id
+        data_type: bigint
+        description: Input material item type identifier.
+        tests:
+          - not_null
+      - name: material_quantity
+        data_type: bigint
+        description: Base ME-0 units of material_type_id required per manufacturing run.
+        tests:
+          - not_null
+      - name: manufacturing_time
+        data_type: bigint
+        description: Base manufacturing duration in seconds per run.
+      - name: max_production_limit
+        data_type: bigint
+        description: Maximum runs per blueprint copy.
+      - name: material_count
+        data_type: bigint
+        description: Number of distinct input materials required by this blueprint.

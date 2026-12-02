@@ -14,7 +14,7 @@ def _():
     import numpy as np
     import polars as pl
     import traitlets
-    from transform.notebook_access import open_analysis_connection
+    from parquet_access import open_analysis_connection
 
     return (
         Path,
@@ -45,7 +45,7 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(date, open_analysis_connection, pl):
     STUDY_START = date(2022, 6, 1)
-    STUDY_END = date(2026, 9, 1)
+    STUDY_END = date(2026, 12, 1)
     with open_analysis_connection() as connection:
         history_df = connection.execute(
             """

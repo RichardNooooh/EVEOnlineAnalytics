@@ -1,15 +1,15 @@
 """Read retained reference data and parse manufacturing recipes."""
 
 import json
+import os
 import tarfile
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
 
-REFERENCE_ARCHIVE_DIRECTORY = Path(".local/data/raw/everef/reference-data/objects")
-REFERENCE_ARCHIVE_SUFFIX = "_reference-data-latest.tar.xz"
-REFERENCE_ARCHIVE_TIMESTAMP_FORMAT = "%Y%m%dT%H%M%SZ"
+REFERENCE_ARCHIVE_SUBPATH = Path("originals/everef/reference-data")
+REFERENCE_ARCHIVE_SUFFIX = ".tar.xz"
 
 
 def find_repo_root(start_path=None):
@@ -21,34 +21,35 @@ def find_repo_root(start_path=None):
 
 
 def retained_reference_archive(repo_root=None):
-    root = find_repo_root() if repo_root is None else Path(repo_root)
-    archive_directory = root / REFERENCE_ARCHIVE_DIRECTORY
+    env_root = os.environ.get("EVE_MARKET_DATA_ROOT", "").strip()
+    if repo_root is None and env_root:
+        data_root = Path(env_root).expanduser().resolve()
+    else:
+        root = find_repo_root() if repo_root is None else Path(repo_root)
+        data_root = root / ".local" / "data"
+    archive_directory = data_root / REFERENCE_ARCHIVE_SUBPATH
     candidates = []
-    for archive_path in archive_directory.rglob(f"*{REFERENCE_ARCHIVE_SUFFIX}"):
-        if not archive_path.is_file():
-            continue
-        timestamp_text, separator, _ = archive_path.name.partition("__")
-        if separator != "__" or len(timestamp_text) != 16:  # expected length of timestamp text
-            continue
-        try:
-            parsed_timestamp = datetime.strptime(timestamp_text, REFERENCE_ARCHIVE_TIMESTAMP_FORMAT)
-        except ValueError:
-            continue
-        if parsed_timestamp.strftime(REFERENCE_ARCHIVE_TIMESTAMP_FORMAT) != timestamp_text:
-            continue
-        candidates.append((timestamp_text, str(archive_path), archive_path))
+    if archive_directory.is_dir():
+        for archive_path in archive_directory.iterdir():
+            if not archive_path.is_file() or not archive_path.name.endswith(REFERENCE_ARCHIVE_SUFFIX):
+                continue
+            date_text = archive_path.name.removesuffix(REFERENCE_ARCHIVE_SUFFIX)
+            try:
+                parsed_date = date.fromisoformat(date_text)
+            except ValueError:
+                continue
+            if parsed_date.isoformat() != date_text:
+                continue
+            candidates.append((parsed_date, str(archive_path), archive_path))
 
     if not candidates:
         raise FileNotFoundError(
             f"No retained reference archive found under {archive_directory}. "
-            "Run the reference ingestion workflow to retain a "
-            "*_reference-data-latest.tar.xz archive before running this notebook."
+            "Run reference-data ingestion to retain a {YYYY-MM-DD}.tar.xz archive before running this notebook."
         )
 
-    _, _, archive_path = max(candidates)
-    acquisition_timestamp = datetime.strptime(
-        archive_path.name.partition("__")[0], REFERENCE_ARCHIVE_TIMESTAMP_FORMAT
-    ).replace(tzinfo=UTC)
+    archive_date, _, archive_path = max(candidates)
+    acquisition_timestamp = datetime(archive_date.year, archive_date.month, archive_date.day, tzinfo=UTC)
     return archive_path, acquisition_timestamp
 
 

@@ -243,22 +243,6 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
     assert "AWS_ACCESS_KEY_ID" not in mh_task.environment
     assert "AWS_SECRET_ACCESS_KEY" not in mh_task.environment
 
-    sync_references = module.sync_references
-    assert sync_references["dag_kwargs"]["dag_id"] == "sync_references"
-    assert sync_references["dag_kwargs"]["params"] is None
-    sync_ref_task = sync_references["task"]
-    assert sync_ref_task.pool == "canonical_market_writer"
-    assert sync_ref_task.pool_slots == 1
-    assert sync_ref_task.command == [
-        "everef",
-        "references",
-        "--local",
-        "--data-root",
-        "/opt/eve-market/data",
-    ]
-    assert "AWS_ACCESS_KEY_ID" not in sync_ref_task.environment
-    assert "AWS_SECRET_ACCESS_KEY" not in sync_ref_task.environment
-
     backfill_references = module.backfill_references
     assert backfill_references["dag_kwargs"]["dag_id"] == "backfill_references"
     assert backfill_references["dag_kwargs"]["params"]["start_date"].default == "2023-04-29"
@@ -283,8 +267,8 @@ def test_backfill_dags_wire_writer_pool_commands_params_and_local_mode(monkeypat
     assert "AWS_ACCESS_KEY_ID" not in bf_ref_task.environment
     assert "AWS_SECRET_ACCESS_KEY" not in bf_ref_task.environment
 
-    for removed_order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
-        assert not hasattr(module, removed_order_dag_id)
+    for removed_dag_id in ("sync_references", "backfill_market_orders", "backfill_fuzzwork_orders"):
+        assert not hasattr(module, removed_dag_id)
 
 
 def test_backfill_dags_respect_custom_writer_pool_in_s3_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -298,7 +282,7 @@ def test_backfill_dags_respect_custom_writer_pool_in_s3_mode(monkeypatch: pytest
 
     module = _load_dag_module(monkeypatch, "backfill_dags.py")
 
-    for dag_id in ("backfill_market_history", "sync_references", "backfill_references"):
+    for dag_id in ("backfill_market_history", "backfill_references"):
         task = getattr(module, dag_id)["task"]
         assert task.pool == "custom_market_pool"
         assert task.pool_slots == 1
@@ -306,8 +290,8 @@ def test_backfill_dags_respect_custom_writer_pool_in_s3_mode(monkeypatch: pytest
         assert "--s3-bucket" in task.command
         assert "eve-market-prod" in task.command
 
-    for removed_order_dag_id in ("backfill_market_orders", "backfill_fuzzwork_orders"):
-        assert not hasattr(module, removed_order_dag_id)
+    for removed_dag_id in ("sync_references", "backfill_market_orders", "backfill_fuzzwork_orders"):
+        assert not hasattr(module, removed_dag_id)
 
 
 def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_inputs(
@@ -333,6 +317,16 @@ def test_bootstrap_backfill_dag_uses_parquet_and_writer_pool_for_canonical_input
     assert ref_task.pool_slots == 1
     assert ref_task.command == ["everef", "references", "--local", "--data-root", "/opt/eve-market/data"]
     assert "AWS_ACCESS_KEY_ID" not in ref_task.environment
+
+    publish_task = tasks_by_id["publish_market_marts"]
+    assert publish_task.pool == "canonical_market_writer"
+    assert publish_task.pool_slots == 2
+    assert publish_task.command == ["publish-marts", "--local", "--data-root", "/opt/eve-market/data"]
+    assert sorted(t.task_id for t in publish_task.upstream_tasks) == [
+        "sync_raw_market_history",
+        "sync_raw_references",
+    ]
+    assert "AWS_ACCESS_KEY_ID" not in publish_task.environment
 
     assert "sync_raw_market_orders" not in tasks_by_id
     assert "sync_raw_fuzzwork_orders" not in tasks_by_id

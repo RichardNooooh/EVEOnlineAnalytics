@@ -84,8 +84,9 @@ concurrency rules:
   ```bash
   eve-ingest everef market-history --local --data-root .local/data
   ```
-- **Current reference archive sync:** Trigger `sync_references` (or run
-  `eve-ingest everef references --local --data-root .local/data`) to resolve the
+- **Current reference archive sync:** Run `daily_market_refresh`,
+  `bootstrap_backfill_all`, or the CLI directly
+  (`eve-ingest everef references --local --data-root .local/data`) to resolve the
   newest dated archive in Everef's `/reference-data/history/` index, publish all
   6 current dimensions (`types`, `regions`, `groups`, `categories`,
   `market_groups`, `meta_groups`) and same-extract manufacturing & publication

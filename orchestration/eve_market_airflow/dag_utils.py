@@ -384,7 +384,7 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
         params=params,
     )
     def _bootstrap_backfill():
-        build_parquet_ingestion_task(
+        sync_market_history = build_parquet_ingestion_task(
             task_id="sync_raw_market_history",
             command=[
                 "everef",
@@ -398,11 +398,18 @@ def build_bootstrap_backfill_dag(*, dag_id: str, tags: list[str]):
             pool=canonical_writer_pool(),
             pool_slots=1,
         )
-        build_parquet_ingestion_task(
+        sync_references = build_parquet_ingestion_task(
             task_id="sync_raw_references",
             command=["everef", "references", *parquet_ingestion_command_args()],
             pool=canonical_writer_pool(),
             pool_slots=1,
         )
+        publish_marts = build_parquet_mart_publish_task(
+            task_id="publish_market_marts",
+            pool=canonical_writer_pool(),
+            pool_slots=2,
+            retries=0,
+        )
+        [sync_market_history, sync_references] >> publish_marts
 
     return _bootstrap_backfill()

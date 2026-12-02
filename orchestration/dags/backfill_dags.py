@@ -20,12 +20,6 @@ _DAG_CONFIGS: list[BackfillDagConfig] = [
         "tags": ["ingestion", "everef", "market-history", "backfill"],
         "has_date_range": True,
     },
-    {
-        "dag_id": "sync_references",
-        "command_name": "references",
-        "tags": ["ingestion", "everef", "references", "sync"],
-        "has_date_range": False,
-    },
 ]
 
 for config in _DAG_CONFIGS:

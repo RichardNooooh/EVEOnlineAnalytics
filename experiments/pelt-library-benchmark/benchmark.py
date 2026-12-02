@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-NOTEBOOK = HERE.parent / "market_analysis" / "02_detection_method_exploration.ipynb"
+NOTEBOOK = HERE.parent / "market_analysis" / "05_detection_method_exploration.py"
 RUNTIME_ROOT = HERE.parent / ".local" / "pelt-library-benchmark"
 OUTPUT_DIR = RUNTIME_ROOT / "runs" / datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
 np: Any
@@ -230,38 +230,55 @@ def prepare_cases(inputs=None):
                 )
         input_source = str(inputs)
     else:
-        raw = NOTEBOOK.read_bytes()
-        notebook = json.loads(raw)
-        namespace: dict[str, Any] = {
-            "np": np,
-            "pl": pl,
-            "HISTORY_START": date(2022, 6, 1),
-            "HISTORY_END": date(2026, 9, 1),
-        }
-        from transform.notebook_access import open_analysis_connection
+        import sys
 
-        namespace["open_analysis_connection"] = open_analysis_connection
-        cells = {cell["id"]: cell for cell in notebook["cells"]}
-        # Stable cell IDs allow insertion/reordering of unrelated notebook cells.
-        # The minimal namespace avoids loading notebook-only UI/profiling packages.
-        for cell_id in ("input-sql", "input-calendar-features-slot", "6bffe3be", "de32960e", "f410c22c", "36ebf1a9"):
-            exec(compile("".join(cells[cell_id]["source"]), f"notebook cell {cell_id}", "exec"), namespace)
-        features = namespace["features"]
-        rows = namespace["_prepare_pelt_rows"](features.filter(pl.col("type_id") == 34))
-        runs = list(namespace["_iter_pelt_runs"](rows))
-        activity = next(
-            run
-            for run in runs
-            if run.get_column("feature")[0] == "log_volume" and run.get_column("feature_value").is_not_null().all()
+        experiments_root = str(HERE.parent)
+        if experiments_root not in sys.path:
+            sys.path.insert(0, experiments_root)
+        from market_analysis.parquet_access import open_analysis_connection
+
+        history_start = date(2022, 6, 1)
+        history_end = date(2026, 12, 1)
+        with open_analysis_connection() as connection:
+            raw_df = connection.execute(
+                """
+                select market_date, average as vwap, volume
+                from main.int_study_panel_history
+                where type_id = 34 and market_date between ? and ?
+                order by market_date
+                """,
+                [history_start, history_end],
+            ).pl()
+        calendar_df = pl.DataFrame({"market_date": pl.date_range(history_start, history_end, "1d", eager=True)})
+        daily_df = (
+            calendar_df.join(raw_df, on="market_date", how="left")
+            .with_columns(
+                pl.col("volume").fill_null(0),
+                pl.when(pl.col("vwap").is_finite() & (pl.col("vwap") > 0))
+                .then(pl.col("vwap").log())
+                .otherwise(None)
+                .alias("log_vwap"),
+                pl.col("volume").cast(pl.Float64).log1p().alias("log_volume"),
+            )
+            .sort("market_date")
         )
+
+        def _contiguous_runs(frame: pl.DataFrame, feature: str) -> list[pl.DataFrame]:
+            labeled = frame.select(
+                "market_date",
+                pl.lit(feature).alias("feature"),
+                pl.col(feature).alias("feature_value"),
+            ).with_columns(pl.col("feature_value").is_not_null().rle_id().alias("_run_id"))
+            return [
+                part.drop("_run_id")
+                for part in labeled.partition_by("_run_id", maintain_order=True)
+                if part.get_column("feature_value").is_not_null().all()
+            ]
+
+        activity_runs = _contiguous_runs(daily_df, "log_volume")
+        activity = max(activity_runs, key=lambda run: run.height)
         prices = sorted(
-            [
-                run
-                for run in runs
-                if run.get_column("feature")[0] == "log_vwap"
-                and run.get_column("feature_value").is_not_null().all()
-                and run.height >= 28
-            ],
+            [run for run in _contiguous_runs(daily_df, "log_vwap") if run.height >= 28],
             key=lambda run: run.height,
         )
         selections = [
@@ -289,11 +306,11 @@ def prepare_cases(inputs=None):
             )
         provenance = {
             "notebook_path": str(NOTEBOOK.relative_to(HERE.parents[1])),
-            "notebook_sha256": hashlib.sha256(raw).hexdigest(),
-            "panel_rows": features.height,
-            "panel_items": features.get_column("type_id").n_unique(),
+            "notebook_sha256": hashlib.sha256(NOTEBOOK.read_bytes()).hexdigest(),
+            "panel_rows": daily_df.height,
+            "panel_items": 1,
         }
-        input_source = "read-only notebook input cells"
+        input_source = "read-only parquet analysis marts"
     for case in cases:
         assert case["x"].shape == (len(case["dates"]), 1)
         assert len(case["x"]) >= 28 and np.isfinite(case["x"]).all()
