@@ -51,33 +51,25 @@ dataframes in Polars.
 
 ### Interactive Study Notebooks
 
-- `market_analysis/01_eda_and_study_panel_selection.ipynb` has Plotly ranking and source-row
-  presence charts. Its PyGWalker dataset selector includes the full pre-selection
-  activity rankings, reference/product tables, selected panel, and history summaries.
-- [Weekly item peer network](market_analysis/02_item_peer_network.py) tracks
-  which of the 99 panel items repeatedly move to the same side of their other
-  peers’ median weekly change. Play or scrub the timeline to follow links across
-  weeks. Focus an item to see which neighbors it gained, lost, or retained;
-  the timeline counts remain network-wide. Positions help track items and do
-  not measure economic distance.
-- `market_analysis/03_detection_method_exploration.ipynb` has a Plotly signal
-  explorer with method, feature, category, date, and item controls. Heatmap rows
-  are ordered by category and type ID. Hover shows original scores and baseline
-  diagnostics; color clipping does not change scores. Unscored observations
-  remain distinct. The individual review plots can include retrospective PELT context.
-- PyGWalker in the study-panel and detection notebooks launches only when **Launch PyGWalker** is pressed.
-  Datasets are selectable, filters are optional, and there is no automatic
-  sampling. Both notebooks explicitly use offline privacy mode and disable cloud
-  computation. In the detection notebook, full-history MAD/Z-score tables and the
-  comparison are separate from PELT boundaries, segments, and diagnostics;
-  interval tables use overlapping-date filters.
-- **Build ProfileReport** in the detection notebook generates a report for the
-  selected item, dates, and features on demand. Reports display inline rather
-  than being generated automatically for the whole panel.
+All `market_analysis/` notebooks run in **Marimo** against published Parquet via
+[`market_analysis/parquet_access.py`](market_analysis/parquet_access.py) (reading
+`curated/market-marts/latest.json`, `curated/analysis-marts/latest.json`, and
+`typed/everef/reference-data/latest.json` into in-memory DuckDB views):
 
-Filtering, joins, and detector tables remain Polars. The installed PyGWalker
-release needs a pandas conversion at its input boundary for compatibility with
-Polars 2; profiling also needs pandas. Retain `pandas>=2.3,<3` for the accepted
-profiler.
+- [01: EDA and study panel selection](market_analysis/01_eda_and_study_panel_selection.py):
+  Forge activity rankings, source-row coverage, retained 99-item panel
+  distributions, production graph, and reproducible seed exports.
+- [03: Weekly item peer network](market_analysis/03_item_peer_network.py):
+  tracks which of the 99 panel items repeatedly move to the same side of their
+  other peers’ median weekly change. Play or scrub the timeline to follow links
+  across weeks. Focus an item to see which neighbors it gained, lost, or
+  retained; the timeline counts remain network-wide. Positions help track items
+  and do not measure economic distance.
+- [05: Detection method exploration](market_analysis/05_detection_method_exploration.py):
+  Rolling MAD, Rolling Z-score, and retrospective PELT change-point exploration
+  with native Marimo Signal Explorer and Full-data Explorer controls. Hover
+  shows original scores and baseline diagnostics; color clipping does not change
+  scores. Unscored observations remain distinct.
 
-The study notebooks are not yet wired to the published Parquet inputs.
+Run `mise run transform:export-analysis` after updating seeds or ingesting new
+market/reference data so `curated/analysis-marts/latest.json` is up to date.
