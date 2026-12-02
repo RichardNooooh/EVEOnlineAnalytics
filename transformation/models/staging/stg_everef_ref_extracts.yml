@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: stg_everef_ref_extracts
+    description: >-
+      Staged dated reference-data extract catalog mapping archive_date to
+      content-addressed manufacturing and publication-status hashes.
+    columns:
+      - name: archive_date
+        data_type: date
+        tests:
+          - not_null
+          - unique
+      - name: extract_hash
+        data_type: varchar
+        tests:
+          - not_null
+      - name: is_complete
+        data_type: boolean
+        tests:
+          - not_null

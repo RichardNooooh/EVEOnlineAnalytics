@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from transform.publish_marts import MartPublishError, publish_market_marts
+from transform.publish_marts import MartPublishError, publish_analysis_marts, publish_market_marts
 from transform.storage import LocalFilesystemStorage, S3Storage, StorageBackend
 
 if TYPE_CHECKING:
@@ -58,6 +58,57 @@ def _build_storage(args: argparse.Namespace) -> StorageBackend:
     )
 
 
+def _add_common_transform_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--local",
+        action="store_true",
+        default=False,
+        help="Use a local filesystem data root instead of private S3 (requires no AWS credentials).",
+    )
+    subparser.add_argument(
+        "--data-root",
+        default=None,
+        help="Local filesystem data root used with --local (defaults to EVE_MARKET_DATA_ROOT or /opt/eve-market/data).",
+    )
+    subparser.add_argument(
+        "--s3-bucket",
+        default=None,
+        help="Private S3 bucket name for durable storage (defaults to EVE_MARKET_S3_BUCKET).",
+    )
+    subparser.add_argument(
+        "--s3-prefix",
+        default=None,
+        help="Optional S3 key prefix under the bucket (defaults to EVE_MARKET_S3_PREFIX).",
+    )
+    subparser.add_argument(
+        "--s3-endpoint-url",
+        default=None,
+        help="Optional S3-compatible endpoint URL such as SeaweedFS (defaults to EVE_MARKET_S3_ENDPOINT_URL).",
+    )
+    subparser.add_argument(
+        "--s3-region",
+        default=None,
+        help="Optional S3 region name (defaults to EVE_MARKET_S3_REGION or AWS defaults).",
+    )
+    subparser.add_argument(
+        "--threads",
+        type=int,
+        default=int(os.environ.get("DBT_THREADS", "4")),
+        help="DuckDB / dbt thread count (default: DBT_THREADS or 4).",
+    )
+    subparser.add_argument(
+        "--prune-older-than-hours",
+        type=float,
+        default=24.0,
+        help="Delete unreferenced build directories older than this many hours (0 disables pruning).",
+    )
+    subparser.add_argument(
+        "--project-dir",
+        default=None,
+        help="Path to the dbt project directory containing dbt_project.yml and profiles.yml.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run EVE market curated Parquet transformations.")
     subparsers = parser.add_subparsers(dest="command")
@@ -67,54 +118,13 @@ def build_parser() -> argparse.ArgumentParser:
         "publish-marts",
         help="Build, test, and atomically publish curated_daily_prices and curated_trade_volume.",
     )
-    publish.add_argument(
-        "--local",
-        action="store_true",
-        default=False,
-        help="Use a local filesystem data root instead of private S3 (requires no AWS credentials).",
+    _add_common_transform_args(publish)
+
+    export_analysis = subparsers.add_parser(
+        "export-analysis",
+        help="Build, test, and atomically publish dim_types and Forge study analysis marts.",
     )
-    publish.add_argument(
-        "--data-root",
-        default=None,
-        help="Local filesystem data root used with --local (defaults to EVE_MARKET_DATA_ROOT or /opt/eve-market/data).",
-    )
-    publish.add_argument(
-        "--s3-bucket",
-        default=None,
-        help="Private S3 bucket name for durable storage (defaults to EVE_MARKET_S3_BUCKET).",
-    )
-    publish.add_argument(
-        "--s3-prefix",
-        default=None,
-        help="Optional S3 key prefix under the bucket (defaults to EVE_MARKET_S3_PREFIX).",
-    )
-    publish.add_argument(
-        "--s3-endpoint-url",
-        default=None,
-        help="Optional S3-compatible endpoint URL such as SeaweedFS (defaults to EVE_MARKET_S3_ENDPOINT_URL).",
-    )
-    publish.add_argument(
-        "--s3-region",
-        default=None,
-        help="Optional S3 region name (defaults to EVE_MARKET_S3_REGION or AWS defaults).",
-    )
-    publish.add_argument(
-        "--threads",
-        type=int,
-        default=int(os.environ.get("DBT_THREADS", "4")),
-        help="DuckDB / dbt thread count (default: DBT_THREADS or 4).",
-    )
-    publish.add_argument(
-        "--prune-older-than-hours",
-        type=float,
-        default=24.0,
-        help="Delete unreferenced build directories older than this many hours (0 disables pruning).",
-    )
-    publish.add_argument(
-        "--project-dir",
-        default=None,
-        help="Path to the dbt project directory containing dbt_project.yml and profiles.yml.",
-    )
+    _add_common_transform_args(export_analysis)
     return parser
 
 
@@ -134,19 +144,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "publish-marts":
+    if args.command in {"publish-marts", "export-analysis"}:
         try:
             storage = _build_storage(args)
         except ValueError as exc:
             parser.error(str(exc))
         project_dir = Path(args.project_dir).resolve() if args.project_dir else _default_project_dir()
         try:
-            publish_market_marts(
-                storage=storage,
-                project_dir=project_dir,
-                threads=args.threads,
-                prune_older_than_hours=args.prune_older_than_hours,
-            )
+            if args.command == "publish-marts":
+                publish_market_marts(
+                    storage=storage,
+                    project_dir=project_dir,
+                    threads=args.threads,
+                    prune_older_than_hours=args.prune_older_than_hours,
+                )
+            else:
+                publish_analysis_marts(
+                    storage=storage,
+                    project_dir=project_dir,
+                    threads=args.threads,
+                    prune_older_than_hours=args.prune_older_than_hours,
+                )
         except MartPublishError as exc:
             logging.getLogger(__name__).error("%s", exc)
             return 1

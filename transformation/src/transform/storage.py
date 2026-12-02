@@ -16,9 +16,22 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 MARKET_HISTORY_ACCEPTED_COUNTS_KEY = "state/everef/market-history/accepted-counts.json"
+REFERENCE_DATA_LATEST_KEY = "typed/everef/reference-data/latest.json"
+REFERENCE_DATA_EXTRACTS_KEY = "typed/everef/reference-data/extracts.parquet"
+REFERENCE_MANUFACTURING_HISTORY_PREFIX = "typed/everef/reference-data/history/manufacturing"
 CURATED_MARTS_LATEST_KEY = "curated/market-marts/latest.json"
 CURATED_MARTS_BUILDS_PREFIX = "curated/market-marts/builds"
 CURATED_MART_NAMES: tuple[str, ...] = ("curated_daily_prices", "curated_trade_volume")
+ANALYSIS_MARTS_LATEST_KEY = "curated/analysis-marts/latest.json"
+ANALYSIS_MARTS_BUILDS_PREFIX = "curated/analysis-marts/builds"
+ANALYSIS_MART_NAMES: tuple[str, ...] = (
+    "dim_types",
+    "int_forge_market_history",
+    "int_study_panel",
+    "int_study_panel_history",
+    "int_manufacturing_state_spans",
+    "int_blueprint_manufacturing_recipes",
+)
 
 _COPY_CHUNK_BYTES = 1024 * 1024
 _NOT_FOUND_ERROR_CODES = frozenset({"NoSuchKey", "NotFound", "404"})
@@ -52,6 +65,14 @@ def curated_mart_build_key(build_id: str, mart_name: str) -> str:
     if mart_name not in CURATED_MART_NAMES:
         raise ValueError(f"Unsupported curated mart {mart_name!r}; expected one of {CURATED_MART_NAMES}")
     return f"{CURATED_MARTS_BUILDS_PREFIX}/{build_id}/{mart_name}.parquet"
+
+
+def analysis_mart_build_key(build_id: str, mart_name: str) -> str:
+    if not build_id or _BUILD_ID_RE.fullmatch(build_id) is None or build_id in {".", ".."}:
+        raise ValueError(f"Invalid analysis mart build_id: {build_id!r}")
+    if mart_name not in ANALYSIS_MART_NAMES:
+        raise ValueError(f"Unsupported analysis mart {mart_name!r}; expected one of {ANALYSIS_MART_NAMES}")
+    return f"{ANALYSIS_MARTS_BUILDS_PREFIX}/{build_id}/{mart_name}.parquet"
 
 
 @dataclass(frozen=True)

@@ -212,6 +212,19 @@ data_root="${EVE_MARKET_DATA_ROOT:-$repo_root/.local/data}"
 uv --directory "$repo_root/transformation" run eve-transform publish-marts --local --data-root "$data_root"
 '''
 
+[tasks."transform:export-analysis"]
+description = "Build and publish dbt analysis marts (dim_types and Forge study panel) locally via eve-transform"
+raw = true
+run = '''
+set -e
+repo_root=$(git rev-parse --show-toplevel) || {
+  printf '%s\n' "Unable to locate the repository root." >&2
+  exit 1
+}
+data_root="${EVE_MARKET_DATA_ROOT:-$repo_root/.local/data}"
+uv --directory "$repo_root/transformation" run eve-transform export-analysis --local --data-root "$data_root"
+'''
+
 [tasks."bi:up"]
 description = "Generate Evidence sources and start local BI"
 env = { _.file = ["infra/local/.env", "infra/local/versions.txt"] }

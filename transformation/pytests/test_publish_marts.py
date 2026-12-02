@@ -10,12 +10,18 @@ import pytest
 from transform.cli import main
 from transform.publish_marts import (
     MartPublishError,
+    load_analysis_marts_manifest,
     load_curated_marts_manifest,
+    publish_analysis_marts,
     publish_market_marts,
 )
 from transform.storage import (
+    ANALYSIS_MARTS_LATEST_KEY,
     CURATED_MARTS_LATEST_KEY,
     MARKET_HISTORY_ACCEPTED_COUNTS_KEY,
+    REFERENCE_DATA_EXTRACTS_KEY,
+    REFERENCE_DATA_LATEST_KEY,
+    REFERENCE_MANUFACTURING_HISTORY_PREFIX,
     LocalFilesystemStorage,
     market_history_typed_key,
 )
@@ -251,3 +257,109 @@ def test_missing_accepted_counts_or_missing_parquet_fails_loudly(tmp_path: Path)
     with pytest.raises(MartPublishError, match="Accepted market-history Parquet missing"):
         publish_market_marts(storage=storage, project_dir=PROJECT_DIR, threads=2)
     assert not storage.exists(CURATED_MARTS_LATEST_KEY)
+
+
+def test_publish_analysis_marts_publishes_manifest_and_validates_inputs(tmp_path: Path) -> None:
+    data_root = tmp_path / "data"
+    seed_typed_market_history(
+        data_root,
+        {
+            date(2026, 1, 1): [
+                (date(2026, 1, 1), 10000002, 34, 4.5, 4.8, 4.2, 100, 1000),
+            ],
+        },
+    )
+    storage = LocalFilesystemStorage(data_root)
+
+    with pytest.raises(MartPublishError, match="Reference-data manifest not found"):
+        publish_analysis_marts(storage=storage, project_dir=PROJECT_DIR, threads=2)
+    assert not storage.exists(ANALYSIS_MARTS_LATEST_KEY)
+
+    dims: dict[str, str] = {}
+    con = duckdb.connect(":memory:")
+    try:
+        for dim_name in ("types", "regions", "groups", "categories", "market_groups"):
+            rel_key = f"typed/everef/reference-data/dimensions/test/{dim_name}.parquet"
+            dest = storage.resolve_path(rel_key)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(f"COPY (SELECT 1 AS id) TO '{dest}' (FORMAT PARQUET)")
+            dims[dim_name] = rel_key
+        extracts_dest = storage.resolve_path(REFERENCE_DATA_EXTRACTS_KEY)
+        extracts_dest.parent.mkdir(parents=True, exist_ok=True)
+        con.execute(
+            f"COPY (SELECT DATE '2026-01-01' AS archive_date, 'h1' AS manufacturing_hash) TO '{extracts_dest}' (FORMAT PARQUET)"
+        )
+        for tbl in ("activities", "materials", "products"):
+            mfg_dest = storage.resolve_path(
+                f"{REFERENCE_MANUFACTURING_HISTORY_PREFIX}/manufacturing_hash=h1/{tbl}.parquet"
+            )
+            mfg_dest.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(f"COPY (SELECT 1 AS id) TO '{mfg_dest}' (FORMAT PARQUET)")
+    finally:
+        con.close()
+
+    storage.write_bytes(
+        REFERENCE_DATA_LATEST_KEY,
+        json.dumps(
+            {
+                "archive_date": "2026-01-01",
+                "extract_hash": "test",
+                "dimensions": dims,
+            }
+        ).encode("utf-8"),
+    )
+
+    def fake_dbt_runner(
+        *,
+        project_dir: Path,
+        work_db: Path,
+        scratch_dir: Path,
+        threads: int,
+        selectors: tuple[str, ...],
+    ) -> None:
+        assert "+dim_types" in selectors
+        assert "+int_study_panel_history" in selectors
+        work_con = duckdb.connect(str(work_db))
+        try:
+            work_con.execute("CREATE TABLE main.dim_types AS SELECT 34::BIGINT AS type_id, 'Tritanium' AS type_name")
+            work_con.execute(
+                "CREATE TABLE main.int_forge_market_history AS "
+                "SELECT DATE '2026-01-01' AS market_date, 10000002::BIGINT AS region_id, 34::BIGINT AS type_id, 4.5::DOUBLE AS average"
+            )
+            work_con.execute(
+                "CREATE TABLE main.int_study_panel AS SELECT 34::BIGINT AS type_id, 'Tritanium' AS type_name, 'Minerals' AS study_category"
+            )
+            work_con.execute(
+                "CREATE TABLE main.int_study_panel_history AS "
+                "SELECT DATE '2026-01-01' AS market_date, 10000002::BIGINT AS region_id, 34::BIGINT AS type_id, 'Tritanium' AS type_name, 'Minerals' AS study_category, 4.5::DOUBLE AS average, 1000::BIGINT AS volume"
+            )
+            work_con.execute(
+                "CREATE TABLE main.int_manufacturing_state_spans AS "
+                "SELECT 1::BIGINT AS span_id, 'h1' AS manufacturing_hash, DATE '2026-01-01' AS valid_from_date, NULL::DATE AS valid_to_date, DATE '2026-01-01' AS last_observed_archive_date, 1::BIGINT AS extract_count"
+            )
+            work_con.execute(
+                "CREATE TABLE main.int_blueprint_manufacturing_recipes AS "
+                "SELECT 'h1' AS manufacturing_hash, 687::BIGINT AS blueprint_type_id, 587::BIGINT AS product_type_id, 1::BIGINT AS product_quantity, 34::BIGINT AS material_type_id, 100::BIGINT AS material_quantity, 3600::BIGINT AS manufacturing_time, 10::BIGINT AS max_production_limit, 1::BIGINT AS material_count"
+            )
+        finally:
+            work_con.close()
+
+    result = publish_analysis_marts(
+        storage=storage,
+        project_dir=PROJECT_DIR,
+        threads=2,
+        dbt_runner=fake_dbt_runner,
+    )
+    manifest = load_analysis_marts_manifest(storage)
+    assert manifest is not None
+    assert manifest.build_id == result.manifest.build_id
+    assert result.row_counts == {
+        "dim_types": 1,
+        "int_forge_market_history": 1,
+        "int_study_panel": 1,
+        "int_study_panel_history": 1,
+        "int_manufacturing_state_spans": 1,
+        "int_blueprint_manufacturing_recipes": 1,
+    }
+    for rel_key in manifest.marts.values():
+        assert storage.exists(rel_key)

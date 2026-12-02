@@ -1,0 +1,20 @@
+version: 2
+
+models:
+  - name: stg_everef_manufacturing_activities
+    description: >-
+      Staged blueprint manufacturing activity metadata keyed by
+      (manufacturing_hash, blueprint_type_id, activity).
+    columns:
+      - name: manufacturing_hash
+        data_type: varchar
+        tests:
+          - not_null
+      - name: blueprint_type_id
+        data_type: bigint
+        tests:
+          - not_null
+      - name: activity
+        data_type: varchar
+        tests:
+          - not_null

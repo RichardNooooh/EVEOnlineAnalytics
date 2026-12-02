@@ -269,3 +269,95 @@ sources:
           - name: icon_id
             data_type: bigint
             description: Reference icon identifier for the market-browser group.
+      - name: raw_reference_extracts
+        description: >-
+          Catalog of dated reference-data extracts mapping each archive_date to its
+          content-addressed manufacturing and publication-status hashes.
+        columns:
+          - name: archive_date
+            data_type: date
+            description: Date of the Everef reference-data archive.
+          - name: extract_hash
+            data_type: varchar
+            description: SHA-256 content hash of the reference-data archive.
+          - name: source_build_time
+            data_type: timestamp
+            description: Source build timestamp reported for the extract.
+          - name: time_basis
+            data_type: varchar
+            description: Timestamp basis recorded for the extract.
+          - name: is_complete
+            data_type: boolean
+            description: True when all expected reference tables were present in the archive.
+          - name: manufacturing_hash
+            data_type: varchar
+            description: Content hash of the deduplicated manufacturing blueprint tables, when present.
+          - name: type_publication_hash
+            data_type: varchar
+            description: Content hash of the deduplicated type publication-status table, when present.
+          - name: group_publication_hash
+            data_type: varchar
+            description: Content hash of the deduplicated group publication-status table, when present.
+      - name: raw_manufacturing_activities
+        description: >-
+          Content-addressed blueprint manufacturing activity metadata partitioned by manufacturing_hash.
+        columns:
+          - name: manufacturing_hash
+            data_type: varchar
+            description: Content hash identifying a deduplicated manufacturing blueprint state.
+          - name: blueprint_type_id
+            data_type: bigint
+            description: Blueprint item type identifier.
+          - name: activity
+            data_type: varchar
+            description: Blueprint activity name (manufacturing).
+          - name: max_production_limit
+            data_type: bigint
+            description: Maximum runs per blueprint copy.
+          - name: manufacturing_time
+            data_type: bigint
+            description: Base manufacturing duration in seconds per run.
+          - name: material_count
+            data_type: bigint
+            description: Number of distinct input materials required by this blueprint activity.
+          - name: product_count
+            data_type: bigint
+            description: Number of distinct output products produced by this blueprint activity.
+      - name: raw_manufacturing_materials
+        description: >-
+          Content-addressed blueprint manufacturing input materials partitioned by manufacturing_hash.
+        columns:
+          - name: manufacturing_hash
+            data_type: varchar
+            description: Content hash identifying a deduplicated manufacturing blueprint state.
+          - name: blueprint_type_id
+            data_type: bigint
+            description: Blueprint item type identifier.
+          - name: activity
+            data_type: varchar
+            description: Blueprint activity name (manufacturing).
+          - name: material_type_id
+            data_type: bigint
+            description: Input material item type identifier.
+          - name: quantity
+            data_type: bigint
+            description: Base ME-0 units of material_type_id required per manufacturing run.
+      - name: raw_manufacturing_products
+        description: >-
+          Content-addressed blueprint manufacturing output products partitioned by manufacturing_hash.
+        columns:
+          - name: manufacturing_hash
+            data_type: varchar
+            description: Content hash identifying a deduplicated manufacturing blueprint state.
+          - name: blueprint_type_id
+            data_type: bigint
+            description: Blueprint item type identifier.
+          - name: activity
+            data_type: varchar
+            description: Blueprint activity name (manufacturing).
+          - name: product_type_id
+            data_type: bigint
+            description: Output product item type identifier.
+          - name: quantity
+            data_type: bigint
+            description: Units of product_type_id produced per manufacturing run.

@@ -1,0 +1,24 @@
+version: 2
+
+models:
+  - name: stg_everef_manufacturing_products
+    description: >-
+      Staged blueprint manufacturing output products keyed by
+      (manufacturing_hash, blueprint_type_id, activity, product_type_id).
+    columns:
+      - name: manufacturing_hash
+        data_type: varchar
+        tests:
+          - not_null
+      - name: blueprint_type_id
+        data_type: bigint
+        tests:
+          - not_null
+      - name: product_type_id
+        data_type: bigint
+        tests:
+          - not_null
+      - name: quantity
+        data_type: bigint
+        tests:
+          - not_null
