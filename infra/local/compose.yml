@@ -15,6 +15,8 @@ x-airflow-common: &airflow-common
     AIRFLOW__LOGGING__BASE_LOG_FOLDER: /opt/airflow/logs
     EVE_MARKET_INGESTION_FORCE_PULL: ${EVE_MARKET_INGESTION_FORCE_PULL:-false}
     EVE_MARKET_INGESTION_IMAGE: ${EVE_MARKET_INGESTION_IMAGE:-eve-market-ingestion:local}
+    EVE_MARKET_TRANSFORMATION_IMAGE: ${EVE_MARKET_TRANSFORMATION_IMAGE:-eve-market-transformation:local}
+    EVE_MARKET_DAILY_SCHEDULE: ${EVE_MARKET_DAILY_SCHEDULE:-0 14 * * *}
     EVE_MARKET_STORAGE_MODE: ${EVE_MARKET_STORAGE_MODE:-local}
     EVE_MARKET_WRITER_POOL: ${EVE_MARKET_WRITER_POOL:-canonical_market_writer}
     EVE_MARKET_LOCAL_DATA_HOST_PATH: ${EVE_MARKET_LOCAL_DATA_HOST_PATH:?Set EVE_MARKET_LOCAL_DATA_HOST_PATH in infra/local/.env}
@@ -29,7 +31,6 @@ x-airflow-common: &airflow-common
     POSTGRES_DB: ${POSTGRES_DB:-airflow}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in infra/local/.env}
     POSTGRES_USER: ${POSTGRES_USER:-airflow}
-    RAW_FILES_POSTGRES_PASSWORD: ${RAW_FILES_POSTGRES_PASSWORD:?Set RAW_FILES_POSTGRES_PASSWORD in infra/local/.env}
     INGESTION_APP_GID: ${INGESTION_APP_GID:-10001}
     INGESTION_APP_UID: ${INGESTION_APP_UID:-10001}
     PYTHONPATH: /opt/eve-market/ingestion:/opt/airflow/dags
@@ -58,7 +59,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-airflow}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in infra/local/.env}
       POSTGRES_USER: ${POSTGRES_USER:-airflow}
-      RAW_FILES_POSTGRES_PASSWORD: ${RAW_FILES_POSTGRES_PASSWORD:?Set RAW_FILES_POSTGRES_PASSWORD in infra/local/.env}
     ports:
       - "${POSTGRES_HOST_BIND:-127.0.0.1}:${POSTGRES_HOST_PORT:-5432}:5432"
     healthcheck:
@@ -67,7 +67,6 @@ services:
       timeout: 5s
       retries: 5
     volumes:
-      - ./postgres-init:/docker-entrypoint-initdb.d:ro
       - postgres-data:/var/lib/postgresql/data
     networks:
       - local_jobs

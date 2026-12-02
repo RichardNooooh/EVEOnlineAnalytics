@@ -109,22 +109,52 @@ contract; it would not detect same-count edits. See the
 
 ## Order Snapshots
 
-Everef market orders and Everef's archived Fuzzwork order sets are manually
-runnable, not scheduled. Preserve snapshot identity in storage. Replaying the
-same snapshot must not duplicate rows; an order appearing in a later snapshot
-is a separate observation, not a replacement.
+Everef market orders (`eve-ingest everef market-orders`) and Everef's archived
+Fuzzwork order sets (`eve-ingest everef fuzzwork-orders`) are manual CLI-only
+capabilities. Neither is scheduled or exposed as an Airflow DAG.
+
+1. For each date in `[start_date, end_date]`, list available snapshot files from
+   Everef's daily HTML directory index (HTTP 404 yields an empty day).
+2. For each discovered snapshot:
+   - If both the compressed original and typed Parquet already exist in storage,
+     skip with zero HTTP downloads.
+   - If the compressed original exists without typed Parquet, validate and
+     project the retained original to typed Parquet without re-downloading.
+   - Otherwise download the archive to job-local scratch, validate it (strict
+     schema types, non-null unique `order_id` within the snapshot, and for
+     Fuzzwork an exact `order_set_id` match against the filename), publish the
+     original, then publish the typed `zstd` Parquet under
+     `source_date={YYYY-MM-DD}/`.
+3. Snapshot identity is preserved in storage (`snapshot_time` for Everef market
+   orders; `(order_set_id, snapshot_time)` for Fuzzwork). Replaying the same
+   snapshot does not duplicate rows; an order appearing in a later snapshot is a
+   separate observation, not a replacement.
 
 ## Curated Publication
 
-1. Finish daily ingestion before starting the build. If a selected market
-   update or the daily reference sync fails after retries, leave `latest`
-   unchanged. Successful input writes need not roll back.
-2. Read accepted typed inputs into job-local scratch. Build
-   `curated_daily_prices` and `curated_trade_volume` across all accepted market
-   dates. Run both marts' dependency tests before publication.
-3. Upload both validated outputs, then replace `latest` in one operation. A
-   failed build, test, or upload must leave the previous pair readable.
-4. Readers resolve `latest` once per logical read. They do not consume
-   unpublished objects or dbt work databases.
+1. In `daily_market_refresh` (scheduled daily via `EVE_MARKET_DAILY_SCHEDULE`,
+   default `0 14 * * *` UTC), run `refresh_market_history` (`pool_slots=1`,
+   `retries=2`) and `sync_current_references` (`pool_slots=1`, `retries=2`) in
+   parallel before `publish_market_marts` (`pool_slots=2`). If either upstream
+   refresh fails after retries, `publish_market_marts` does not run and
+   `curated/market-marts/latest.json` remains unchanged. Successful input writes
+   need not roll back and are reused on retry.
+2. `eve-transform publish-marts` reads `state/everef/market-history/accepted-counts.json`,
+   stages all accepted `typed/everef/market-history/*.parquet` once into
+   job-local scratch, and runs a single `dbt build --target parquet` over
+   `+mart_curated_daily_prices +mart_curated_trade_volume` in scratch DuckDB
+   (requiring no originals, reference history, order snapshots, or analytical
+   catalog).
+3. Export both tested marts as sorted `zstd` Parquet, verify readability and
+   matching `(market_date, region_id, type_id)` key sets in both directions,
+   upload both files under `curated/market-marts/builds/{build_id}/`, and
+   atomically replace `curated/market-marts/latest.json` last. A failed build,
+   test, or upload leaves the previous manifest and both referenced files
+   readable.
+4. Publishing a new build never overwrites or immediately deletes the prior
+   build's files; unreferenced builds older than the grace window
+   (`--prune-older-than-hours`, default `24`) are pruned afterward. Readers
+   resolve `latest.json` once per logical read and never consume scratch files
+   or glob build directories.
 
 For file identities and retention, see [Storage Layout](storage_layout.md).

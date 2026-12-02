@@ -3,9 +3,8 @@ version: 2
 models:
   - name: stg_everef_market_orders
     description: >-
-      Typed Everef order snapshots at (source_ref_id, order_id) grain. Preserves
-      observations across snapshots and renames range to order_range. A scratch
-      view over idempotently appended raw source objects, not a current-order-only table.
+      Typed Everef order snapshots at (snapshot_ts, order_id) grain. Preserves
+      observations across snapshots and renames range to order_range.
     columns:
       - name: order_id
         data_type: bigint
@@ -32,19 +31,14 @@ models:
         description: True for buy orders, false for sell orders.
         tests:
           - not_null
-      - name: source_market_date
+      - name: source_date
         data_type: date
-        description: Source file market date captured during ingestion.
-        tests:
-          - not_null
-      - name: source_ref_id
-        data_type: varchar
-        description: Deterministic source-object hash linking to raw_market_orders_objects; excludes file content.
+        description: Archive source date Hive partition.
         tests:
           - not_null
       - name: snapshot_ts
         data_type: timestamp with time zone
-        description: UTC snapshot instant derived from the archive identity, not the order issue time.
+        description: UTC snapshot instant derived from the archive filename, not the order issue time.
         tests:
           - not_null
       - name: location_id
@@ -74,23 +68,17 @@ models:
         tests:
           - not_null
       - name: issued
-        data_type: timestamp
-        description: Source order issue timestamp parsed from UTC, stored without a timezone.
+        data_type: timestamp with time zone
+        description: Source order issue timestamp in UTC.
         tests:
           - not_null
-      - name: expires
-        data_type: timestamp
-        description: Reserved order expiry timestamp; the current Everef publisher writes null.
       - name: duration
         data_type: bigint
         description: Order duration in days.
         tests:
           - not_null
-      - name: reported_by
-        data_type: bigint
-        description: Reserved reporting-character identifier; the current Everef publisher writes null.
       - name: http_last_modified
-        data_type: timestamp
+        data_type: timestamp with time zone
         description: Source-provided HTTP last-modified timestamp carried in the archive row.
       - name: station_id
         data_type: bigint

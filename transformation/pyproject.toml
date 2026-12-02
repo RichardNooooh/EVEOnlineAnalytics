@@ -5,16 +5,29 @@ description = "dbt project for curated market transforms"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "boto3>=1.44.10",
     "dbt-core>=1.11.9",
     "dbt-duckdb>=1.10.1",
     "duckdb>=1.5.2",
 ]
 
+[project.scripts]
+eve-transform = "transform.cli:main"
+
 [dependency-groups]
 dev = [
+    { include-group = "test" },
     "sqlfluff>=4.2.1",
     "sqlfluff-templater-dbt",
 ]
+test = [
+    "pytest>=9.2.0",
+    "testcontainers>=4.15.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["pytests"]
+pythonpath = ["src", "."]
 
 [build-system]
 requires = ["hatchling>=1.27.0"]
@@ -22,3 +35,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/transform"]
+
+[tool.uv]
+exclude-newer = "1 week"

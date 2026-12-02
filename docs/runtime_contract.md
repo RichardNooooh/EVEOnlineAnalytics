@@ -28,8 +28,9 @@ follow Airflow's logging retention.
   in parallel), while the mart build acquires `pool_slots=2` so ingestion and
   mart builds remain mutually exclusive. The daily job builds only the two
   market marts and their required dependencies and tests.
-- Keep manual order-book jobs separate from scheduled refreshes and outside
-  `canonical_market_writer`.
+- Keep manual order-book jobs as standalone CLI capabilities
+  (`eve-ingest everef market-orders` and `eve-ingest everef fuzzwork-orders`),
+  outside Airflow and outside `canonical_market_writer`.
 - Run each job on a container image built from the workload repo. Compose can
   use local development images; deployed runs should use immutable image
   references. Pass runtime settings and credentials independently of the image.

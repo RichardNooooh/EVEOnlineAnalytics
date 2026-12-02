@@ -20,14 +20,16 @@ During startup, `airflow-init` idempotently provisions a 2-slot writer pool
   prefixes (`1 + 1 <= 2`).
 - Curated mart builds acquire **`pool_slots=2`**, making any market or reference
   ingestion mutually exclusive with a mart build (`1 + 2 > 2`).
-- Manual order-snapshot DAGs (`backfill_market_orders`,
-  `backfill_fuzzwork_orders`) run outside `canonical_market_writer`.
+- Order-snapshot ingestion (`eve-ingest everef market-orders` and
+  `eve-ingest everef fuzzwork-orders`) is a manual CLI-only capability and is
+  not exposed in Airflow.
 
 ## One-Week Cutover Check
 
-1. Build the local ingestion image (`mise run ingestion:image`) and start the
-   Compose stack (`mise run airflow:up`) with an **empty local data directory**
-   and `EVE_MARKET_STORAGE_MODE=local`.
+1. Build the local ingestion and transformation images (`mise run ingestion:image`
+   and `mise run transformation:image`) and start the Compose stack
+   (`mise run airflow:up`) with an **empty local data directory** and
+   `EVE_MARKET_STORAGE_MODE=local`.
 2. Trigger `backfill_market_history` for a one-week window (or run
    `eve-ingest everef market-history --start-date <YYYY-MM-DD> --end-date <YYYY-MM-DD> --local --data-root .local/data`).
    Verify it writes compressed originals
@@ -35,11 +37,34 @@ During startup, `airflow-init` idempotently provisions a 2-slot writer pool
    (`typed/everef/market-history/{YYYY-MM-DD}.parquet`), and
    `state/everef/market-history/accepted-counts.json` for the available dates
    without requiring manually uploaded archives.
-3. Run the Parquet mart build over that local data. Both marts and their
-   dependency tests must pass before the job publishes `latest`.
-4. Open the two Parquet outputs referenced by `latest` with standalone DuckDB,
-   without an Airflow connection. Verify the expected date coverage and the same
-   market keys in both marts.
+3. Trigger `publish_market_marts` (or run `mise run transform:build`, which
+   wraps `uv --directory transformation run eve-transform publish-marts --local --data-root .local/data`)
+   over that local data. Both marts and their dependency tests must pass before
+   the job updates `curated/market-marts/latest.json`.
+4. Open the two Parquet outputs referenced by `curated/market-marts/latest.json`
+   with standalone DuckDB (`mise run duckdb:connect`, without an Airflow
+   connection). Verify the expected date coverage and that the
+   `(market_date, region_id, type_id)` key sets match in both directions:
+   ```sql
+   SELECT MIN(market_date), MAX(market_date), COUNT(DISTINCT market_date), COUNT(*)
+   FROM curated_daily_prices;
+
+   SELECT COUNT(*) AS prices_not_in_volume FROM (
+     SELECT market_date, region_id, type_id FROM curated_daily_prices
+     EXCEPT
+     SELECT market_date, region_id, type_id FROM curated_trade_volume
+   );
+
+   SELECT COUNT(*) AS volume_not_in_prices FROM (
+     SELECT market_date, region_id, type_id FROM curated_trade_volume
+     EXCEPT
+     SELECT market_date, region_id, type_id FROM curated_daily_prices
+   );
+   ```
+5. For scheduled daily refreshes, enable `daily_market_refresh` (default
+   `0 14 * * *` UTC via `EVE_MARKET_DAILY_SCHEDULE`), which runs
+   `refresh_market_history` (`pool_slots=1`) and `sync_current_references`
+   (`pool_slots=1`) before `publish_market_marts` (`pool_slots=2`).
 
 ## Full Historical Load
 
@@ -106,9 +131,9 @@ concurrency rules:
   `backfill_references` each take `pool_slots=1` in the 2-slot
   `canonical_market_writer` pool, they can run concurrently while still
   serializing against `pool_slots=2` mart builds.
-- **Order snapshots:** Trigger `backfill_market_orders` and
-  `backfill_fuzzwork_orders` separately on request; neither is part of the daily
-  refresh, the historical market/reference load, or `canonical_market_writer`.
+- **Order snapshots (CLI-only):** Run `eve-ingest everef market-orders` or
+  `eve-ingest everef fuzzwork-orders` directly via CLI when needed; neither is
+  exposed in Airflow or part of the daily refresh or `canonical_market_writer`.
 
 See the [ingestion guide](../../ingestion/README.md) and
 [transformation guide](../../transformation/README.md) for the job contracts.

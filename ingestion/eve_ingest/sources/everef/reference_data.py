@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Literal
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from eve_ingest.sources.everef.market_history import build_storage_backend
 from eve_ingest.sources.everef.reference_client import (
     DEFAULT_REFERENCE_HISTORY_START_DATE,
     DatedReferenceArchive,
@@ -35,6 +34,7 @@ from eve_ingest.storage import (
     REFERENCE_EXTRACTS_INDEX_KEY,
     REFERENCE_LATEST_MANIFEST_KEY,
     StorageBackend,
+    build_storage_backend,
     reference_dimension_key,
     reference_group_publication_key,
     reference_manufacturing_key,

@@ -26,8 +26,12 @@ rules, `../docs/storage_layout.md` for durable state, and
   with warnings, enforce monotonic `latest.json`, and support offline
   `--replay-originals` over retained `originals/`. See
   `../docs/data_lifecycle.md#reference-extracts`.
-- **Order snapshots:** Everef market orders and Fuzzwork order sets are separate
-  manual jobs. Preserve observations by snapshot; replay must not duplicate rows.
+- **Order snapshots:** Everef market orders (`.v3.csv.bz2`) and Fuzzwork order
+  sets (`.csv.gz` headerless TSV) are separate manual CLI-only capabilities
+  (`eve-ingest everef market-orders`, `eve-ingest everef fuzzwork-orders`) and
+  are not exposed in Airflow. Retain originals and publish Hive-partitioned
+  `source_date={YYYY-MM-DD}` typed `zstd` Parquet keyed by snapshot identity;
+  replay is idempotent and missing typed files converge from retained originals.
 - **ESI:** Not implemented. Market history `average` means VWAP. If adding ESI
   ingestion, respect `Expires`, the global request limit, and error backoff.
 

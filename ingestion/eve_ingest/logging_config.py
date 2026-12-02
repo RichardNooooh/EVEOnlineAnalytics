@@ -86,8 +86,6 @@ def _iter_loggable_config_fields(config: object) -> list[tuple[str, object]]:
         "s3_prefix",
         "s3_endpoint_url",
         "everef_base_url",
-        "raw_root",
-        "ducklake_metadata_schema",
     }
     collected: list[tuple[str, object]] = []
     for field in fields(config):

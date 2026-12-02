@@ -7,21 +7,14 @@ from unittest.mock import patch
 
 import pytest
 from eve_ingest.__main__ import main
-from eve_ingest.cli.config_builders import build_everef_config, build_everef_market_history_config
+from eve_ingest.cli.config_builders import (
+    build_everef_market_history_config,
+    build_everef_order_snapshots_config,
+)
 from eve_ingest.cli.parser import build_parser
 from eve_ingest.logging_config import configure_logging
 from eve_ingest.sources.everef.market_history_client import DEFAULT_EVEREF_BASE_URL
-from eve_ingest.util import (
-    DEFAULT_DATA_ROOT,
-    DEFAULT_DUCKLAKE_CATALOG,
-    DEFAULT_DUCKLAKE_LOCK_WAIT_TIMEOUT_SECONDS,
-    DEFAULT_DUCKLAKE_METADATA_SCHEMA,
-    DEFAULT_DUCKLAKE_PG_POOL_ACQUIRE_MODE,
-    DEFAULT_DUCKLAKE_PG_POOL_MAX_CONNECTIONS,
-    DEFAULT_DUCKLAKE_PG_POOL_WAIT_TIMEOUT_MILLIS,
-    DEFAULT_RAW_LEDGER_URL,
-    DEFAULT_RAW_ROOT,
-)
+from eve_ingest.util import DEFAULT_DATA_ROOT
 
 
 def test_market_history_defaults_to_s3_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -244,32 +237,65 @@ def test_market_history_validation_errors(
         build_everef_market_history_config(args)
 
 
-def test_legacy_everef_orders_uses_runtime_defaults() -> None:
+@pytest.mark.parametrize("subcommand", ["market-orders", "fuzzwork-orders"])
+def test_order_snapshots_defaults_to_s3_mode(monkeypatch: pytest.MonkeyPatch, subcommand: str) -> None:
+    from datetime import date
+
+    monkeypatch.setenv("EVE_MARKET_S3_BUCKET", "eve-market-prod")
+    monkeypatch.setenv("EVE_MARKET_S3_PREFIX", "analytics")
+    monkeypatch.delenv("EVE_MARKET_S3_ENDPOINT_URL", raising=False)
+    monkeypatch.delenv("EVE_MARKET_EVEREF_BASE_URL", raising=False)
     parser = build_parser()
 
     args = parser.parse_args(
         [
             "everef",
-            "market-orders",
+            subcommand,
             "--start-date",
             "2025-01-01",
             "--end-date",
             "2025-01-31",
         ]
     )
+    config = build_everef_order_snapshots_config(args)
 
-    config = build_everef_config(args)
+    assert config.start_date == date(2025, 1, 1)
+    assert config.end_date == date(2025, 1, 31)
+    assert config.storage.local is False
+    assert config.storage.s3_bucket == "eve-market-prod"
+    assert config.storage.s3_prefix == "analytics"
+    assert config.storage.data_root is None
+    assert config.everef_base_url == DEFAULT_EVEREF_BASE_URL
+    assert config.download_workers == 4
+    assert config.http_timeout_seconds == 30.0
+    assert config.http_max_retries == 3
 
-    assert config.data_root == DEFAULT_DATA_ROOT
-    assert config.raw_files.raw_root == DEFAULT_RAW_ROOT
-    assert config.raw_files.raw_ledger_url == DEFAULT_RAW_LEDGER_URL
-    assert config.raw_files.raw_download_workers == 4
-    assert config.ducklake.ducklake_catalog == DEFAULT_DUCKLAKE_CATALOG
-    assert config.ducklake.ducklake_metadata_schema == DEFAULT_DUCKLAKE_METADATA_SCHEMA
-    assert config.ducklake.lock_wait_timeout_seconds == DEFAULT_DUCKLAKE_LOCK_WAIT_TIMEOUT_SECONDS
-    assert config.ducklake.pg_pool_max_connections == DEFAULT_DUCKLAKE_PG_POOL_MAX_CONNECTIONS
-    assert config.ducklake.pg_pool_wait_timeout_millis == DEFAULT_DUCKLAKE_PG_POOL_WAIT_TIMEOUT_MILLIS
-    assert config.ducklake.pg_pool_acquire_mode == DEFAULT_DUCKLAKE_PG_POOL_ACQUIRE_MODE
+
+@pytest.mark.parametrize("subcommand", ["market-orders", "fuzzwork-orders"])
+def test_order_snapshots_local_mode_and_workers(monkeypatch: pytest.MonkeyPatch, subcommand: str) -> None:
+    monkeypatch.setenv("EVE_MARKET_S3_BUCKET", "should-be-ignored")
+    monkeypatch.delenv("EVE_MARKET_DATA_ROOT", raising=False)
+    parser = build_parser()
+
+    args = parser.parse_args(
+        [
+            "everef",
+            subcommand,
+            "--start-date",
+            "2025-01-01",
+            "--end-date",
+            "2025-01-02",
+            "--download-workers",
+            "8",
+            "--local",
+        ]
+    )
+    config = build_everef_order_snapshots_config(args)
+
+    assert config.storage.local is True
+    assert config.storage.data_root == DEFAULT_DATA_ROOT
+    assert config.storage.s3_bucket is None
+    assert config.download_workers == 8
 
 
 @pytest.mark.parametrize(
@@ -280,20 +306,47 @@ def test_legacy_everef_orders_uses_runtime_defaults() -> None:
                 "everef",
                 "market-orders",
                 "--start-date",
-                "2025-13-01",
+                "2025-01-01",
                 "--end-date",
                 "2025-01-31",
             ],
-            "start_date must be a valid YYYY-MM-DD date",
+            "S3 mode requires --s3-bucket or EVE_MARKET_S3_BUCKET",
+        ),
+        (
+            [
+                "everef",
+                "fuzzwork-orders",
+                "--start-date",
+                "2025-01-01",
+                "--end-date",
+                "2025-01-31",
+                "--local",
+                "--s3-bucket",
+                "conflicting-bucket",
+            ],
+            "--s3-bucket cannot be combined with --local",
         ),
         (
             [
                 "everef",
                 "market-orders",
                 "--start-date",
+                "2025-13-01",
+                "--end-date",
+                "2025-01-31",
+                "--local",
+            ],
+            "start_date must be a valid YYYY-MM-DD date",
+        ),
+        (
+            [
+                "everef",
+                "fuzzwork-orders",
+                "--start-date",
                 "2025-02-01",
                 "--end-date",
                 "2025-01-31",
+                "--local",
             ],
             "start_date must be on or before end_date",
         ),
@@ -305,23 +358,25 @@ def test_legacy_everef_orders_uses_runtime_defaults() -> None:
                 "2025-01-01",
                 "--end-date",
                 "2025-01-31",
-                "--raw-ledger-url",
-                "sqlite:///:memory:",
-            ],
-            "raw_ledger_url must be a PostgreSQL URL",
-        ),
-        (
-            [
-                "everef",
-                "market-orders",
-                "--start-date",
-                "2025-01-01",
-                "--end-date",
-                "2025-01-31",
-                "--raw-download-workers",
+                "--download-workers",
                 "0",
+                "--local",
             ],
-            "raw_download_workers must be at least 1",
+            "download_workers must be at least 1",
+        ),
+        (
+            [
+                "everef",
+                "fuzzwork-orders",
+                "--start-date",
+                "2025-01-01",
+                "--end-date",
+                "2025-01-31",
+                "--everef-base-url",
+                "ftp://invalid.example",
+                "--local",
+            ],
+            "everef_base_url must start with http:// or https://",
         ),
         (
             [
@@ -331,45 +386,39 @@ def test_legacy_everef_orders_uses_runtime_defaults() -> None:
                 "2025-01-01",
                 "--end-date",
                 "2025-01-31",
-                "--ducklake-lock-wait-timeout-seconds",
+                "--http-timeout-seconds",
                 "0",
+                "--local",
             ],
-            "ducklake_lock_wait_timeout_seconds must be greater than 0",
+            "http_timeout_seconds must be greater than 0",
         ),
         (
             [
                 "everef",
-                "market-orders",
+                "fuzzwork-orders",
                 "--start-date",
                 "2025-01-01",
                 "--end-date",
                 "2025-01-31",
-                "--ducklake-pg-pool-max-connections",
+                "--http-max-retries",
                 "-1",
+                "--local",
             ],
-            "ducklake_pg_pool_max_connections must be non-negative",
-        ),
-        (
-            [
-                "everef",
-                "market-orders",
-                "--start-date",
-                "2025-01-01",
-                "--end-date",
-                "2025-01-31",
-                "--ducklake-pg-pool-wait-timeout-millis",
-                "0",
-            ],
-            "ducklake_pg_pool_wait_timeout_millis must be greater than 0",
+            "http_max_retries must be non-negative",
         ),
     ],
 )
-def test_legacy_everef_orders_validation_errors(argv: list[str], error_message: str) -> None:
+def test_order_snapshots_validation_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    error_message: str,
+) -> None:
+    monkeypatch.delenv("EVE_MARKET_S3_BUCKET", raising=False)
     parser = build_parser()
     args = parser.parse_args(argv)
 
     with pytest.raises(ValueError, match=error_message):
-        build_everef_config(args)
+        build_everef_order_snapshots_config(args)
 
 
 @pytest.mark.parametrize(
@@ -416,10 +465,11 @@ def test_legacy_everef_orders_validation_errors(argv: list[str], error_message: 
                 "2025-01-01",
                 "--end-date",
                 "2025-01-31",
-                "--raw-ledger-url",
-                "",
+                "--download-workers",
+                "0",
+                "--local",
             ],
-            "raw_ledger_url must not be empty",
+            "download_workers must be at least 1",
         ),
     ],
 )

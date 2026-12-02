@@ -18,9 +18,8 @@ from eve_ingest.sources.everef.market_history_validation import (
 )
 from eve_ingest.storage import (
     MARKET_HISTORY_ACCEPTED_COUNTS_KEY,
-    LocalFilesystemStorage,
-    S3Storage,
     StorageBackend,
+    build_storage_backend,
     market_history_original_key,
     market_history_typed_key,
 )
@@ -31,7 +30,7 @@ if TYPE_CHECKING:
 
     import pyarrow as pa
 
-    from eve_ingest.cli.config import EverefMarketHistoryCliConfig, StorageCliConfig
+    from eve_ingest.cli.config import EverefMarketHistoryCliConfig
 
 logger = logging.getLogger(__name__)
 
@@ -100,23 +99,6 @@ def save_accepted_counts(storage: StorageBackend, counts: Mapping[str, int]) -> 
     """Persist accepted market-date row counts as deterministic UTF-8 JSON."""
     serialized = json.dumps(dict(sorted(counts.items())), indent=2, sort_keys=True) + "\n"
     storage.write_bytes(MARKET_HISTORY_ACCEPTED_COUNTS_KEY, serialized.encode("utf-8"))
-
-
-def build_storage_backend(storage_config: StorageCliConfig) -> StorageBackend:
-    """Instantiate the configured durable storage backend without silent fallback."""
-    if storage_config.local:
-        if not storage_config.data_root:
-            raise ValueError("Local mode requires a non-empty data_root")
-        return LocalFilesystemStorage(Path(storage_config.data_root))
-
-    if not storage_config.s3_bucket:
-        raise ValueError("S3 mode requires a non-empty s3_bucket")
-    return S3Storage(
-        bucket=storage_config.s3_bucket,
-        prefix=storage_config.s3_prefix,
-        endpoint_url=storage_config.s3_endpoint_url,
-        region_name=storage_config.s3_region,
-    )
 
 
 def backfill_market_history(

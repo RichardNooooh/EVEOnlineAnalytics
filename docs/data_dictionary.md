@@ -41,31 +41,62 @@ index stores the actual accepted count per date, not row-level provenance.
 
 ### `raw_market_orders`
 
-Typed Parquet representation of Everef market order snapshots.
+Typed `zstd` Parquet representation of Everef market order snapshots, stored
+under `typed/everef/market-orders/source_date={YYYY-MM-DD}/market-orders-{snapshot_time}.parquet`
+(manual CLI-only capability; not scheduled or exposed in Airflow).
 
-Expected contract elements:
+Upstream source format and schema versions:
 
-- region identifier
-- `location_id`, `station_id`, and `constellation_id` fields from Everef snapshots
-- snapshot timestamp
-- buy or sell side flags
-- price, volume, range, and location fields from the source snapshot
-- dataset class is snapshot-oriented
-- snapshot identity comes from the source timestamp; replaying the same snapshot
-  does not publish duplicate rows
+- Everef publishes snapshot archives under
+  `/market-orders/history/{YYYY}/{YYYY-MM-DD}/market-orders-{YYYY-MM-DD}_{HH-MM-SS}.v3.csv.bz2`.
+- The `.v3` filename suffix denotes Everef's current CSV schema version (16
+  columns, including `http_last_modified`, `station_id`, `region_id`, and
+  `constellation_id`). Older 2018–2019 `.v1` and `.v2` archives lacked those
+  enrichment columns; ingestion exclusively matches and parses `.v3` snapshots.
+
+Contract elements:
+
+- Grain within one snapshot file: one row per unique non-null `order_id`.
+- Typed columns: `order_id`, `type_id`, `location_id`, `system_id`,
+  `station_id`, `region_id`, `constellation_id`, `is_buy_order`, `price`,
+  `volume_remain`, `volume_total`, `min_volume`, `duration`, `range`, `issued`
+  (UTC), `http_last_modified` (UTC), and `snapshot_ts` (UTC timestamp derived
+  from the filename), partitioned by `source_date={YYYY-MM-DD}`.
+- Legacy placeholder columns (`expires`, `reported_by`, `source_ref_id`) are
+  not emitted.
+- Dataset class is snapshot-oriented: snapshot identity comes from the source
+  timestamp (`snapshot_time`), so replaying the same snapshot does not publish
+  duplicate rows while an order appearing in a later snapshot is preserved as a
+  separate observation.
 
 ### `raw_fuzzwork_orders`
 
-Typed Parquet representation of Fuzzwork order-set snapshots archived by Everef.
+Typed `zstd` Parquet representation of Fuzzwork order-set snapshots archived by
+Everef, stored under
+`typed/everef/fuzzwork-orders/source_date={YYYY-MM-DD}/fuzzwork-orderset-{order_set_id}-{snapshot_time}.parquet`
+(manual CLI-only capability; not scheduled or exposed in Airflow).
 
-Expected contract elements:
+Upstream source format and `order_set_id`:
 
-- order-set identifier
-- snapshot timestamp
-- order row fields preserved from the source TSV snapshot
-- dataset class is snapshot-oriented
-- snapshot identity includes the order set and source timestamp; replaying that
-  snapshot does not publish duplicate rows
+- Everef mirrors Fuzzwork's headerless gzipped TSV dumps under
+  `/fuzzwork/ordersets/{YYYY}/{YYYY-MM-DD}/fuzzwork-orderset-{order_set_id}-{YYYY-MM-DD}_{HH-MM-SS}.csv.gz`.
+- `order_set_id` is Fuzzwork's upstream monotonically increasing scrape batch
+  identifier, embedded in both the archive filename and column 13 of every TSV
+  row (not an internally generated ID). Ingestion validates that every row's
+  `order_set_id` matches the filename's `order_set_id`.
+
+Contract elements:
+
+- Grain within one snapshot file: one row per unique non-null `order_id`.
+- Typed columns: `order_id`, `type_id`, `issued` (UTC), `is_buy_order`,
+  `volume_remain`, `volume_total`, `min_volume`, `price`, `location_id`,
+  `range`, `duration`, `region_id`, `order_set_id`, and `snapshot_ts` (UTC
+  timestamp derived from the filename), partitioned by
+  `source_date={YYYY-MM-DD}`.
+- Legacy `source_ref_id` is not emitted.
+- Dataset class is snapshot-oriented: snapshot identity is
+  `(order_set_id, snapshot_time)`, so replaying the same snapshot does not
+  publish duplicate rows.
 
 ## Reference Data
 

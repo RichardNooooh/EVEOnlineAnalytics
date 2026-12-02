@@ -1,10 +1,10 @@
 with duplicates as (
   select
-    source_ref_id,
+    snapshot_ts,
     order_id,
     count(*) as row_count
   from {{ ref("stg_everef_market_orders") }}
-  group by source_ref_id, order_id
+  group by snapshot_ts, order_id
   having row_count > 1
 )
 
