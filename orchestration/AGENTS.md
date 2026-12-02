@@ -38,8 +38,8 @@ task dependencies.
   `sync_current_references` (`pool_slots=1`, `retries=2`) in parallel, then run
   `publish_market_marts` (`pool_slots=2`) only when both succeed.
 - Manual: publish marts on demand (`publish_market_marts`, `pool_slots=2`),
-  backfill market history (`backfill_market_history`, `pool_slots=1`), sync the
-  newest dated reference archive (`sync_references`, `pool_slots=1`), and
+  run a one-shot bootstrap backfill + mart publish (`bootstrap_backfill_all`),
+  backfill market history (`backfill_market_history`, `pool_slots=1`), and
   backfill reference history (`backfill_references`, `pool_slots=1`) inside
   `canonical_market_writer`. Everef and Fuzzwork order snapshots are manual
   CLI-only capabilities and are not exposed as Airflow DAGs.
