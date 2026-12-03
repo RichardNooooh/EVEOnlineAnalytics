@@ -12,6 +12,7 @@ usage = "latest"
 
 # Data engineering
 duckdb = "latest"
+awscli = "latest"
 
 # Python linting/formatting
 pre-commit = "latest"
@@ -226,13 +227,57 @@ uv --directory "$repo_root/transformation" run eve-transform export-analysis --l
 '''
 
 [tasks."bi:up"]
-description = "Generate Evidence sources and start local BI"
+description = "Generate Evidence Parquet sources and start local BI"
 env = { _.file = ["infra/local/.env", "infra/local/versions.txt"] }
 raw = true
 run = '''
 mkdir -p .local/data .local/logs
 sudo docker compose --env-file infra/local/.env --env-file infra/local/versions.txt -f infra/local/compose.yml --profile bi run --rm evidence /bin/sh -lc "if [ ! -x node_modules/.bin/evidence ]; then npm ci; fi && npm run sources"
 sudo docker compose --env-file infra/local/.env --env-file infra/local/versions.txt -f infra/local/compose.yml --profile bi up -d evidence
+'''
+
+[tasks."bi:build"]
+description = "Generate Evidence Parquet sources and build static site into bi/build/"
+env = { _.file = ["infra/local/.env", "infra/local/versions.txt"] }
+raw = true
+run = '''
+mkdir -p .local/data .local/logs
+sudo docker compose --env-file infra/local/.env --env-file infra/local/versions.txt -f infra/local/compose.yml --profile bi run --rm evidence /bin/sh -lc "if [ ! -x node_modules/.bin/evidence ]; then npm ci; fi && npm run sources && npm run build"
+'''
+
+[tasks."marimo:export"]
+description = "Export Marimo study notebooks as static HTML into bi/build/notebooks/"
+raw = true
+run = '''
+set -e
+repo_root=$(git rev-parse --show-toplevel) || {
+  printf '%s\n' "Unable to locate the repository root." >&2
+  exit 1
+}
+out_dir="$repo_root/bi/build/notebooks"
+mkdir -p "$out_dir"
+uv --directory "$repo_root/experiments" run marimo export html --force "$repo_root/experiments/market_analysis/01_eda_and_study_panel_selection.py" -o "$out_dir/01-eda.html"
+uv --directory "$repo_root/experiments" run marimo export html --force "$repo_root/experiments/market_analysis/03_item_peer_network.py" -o "$out_dir/03-peer-network.html"
+'''
+
+[tasks."bi:deploy"]
+description = "Sync static bi/build/ bundle to public Cloudflare R2 static site bucket"
+env = { _.file = "bi/.env" }
+raw = true
+run = '''
+set -e
+: "${EVE_MARKET_R2_BUCKET:?Set EVE_MARKET_R2_BUCKET to the public Cloudflare R2 static-site bucket name}"
+: "${EVE_MARKET_R2_ENDPOINT_URL:?Set EVE_MARKET_R2_ENDPOINT_URL to https://<account_id>.r2.cloudflarestorage.com}"
+: "${EVE_MARKET_R2_ACCESS_KEY_ID:?Set EVE_MARKET_R2_ACCESS_KEY_ID}"
+: "${EVE_MARKET_R2_SECRET_ACCESS_KEY:?Set EVE_MARKET_R2_SECRET_ACCESS_KEY}"
+unset AWS_PROFILE AWS_SESSION_TOKEN
+AWS_ACCESS_KEY_ID="$EVE_MARKET_R2_ACCESS_KEY_ID" \
+AWS_SECRET_ACCESS_KEY="$EVE_MARKET_R2_SECRET_ACCESS_KEY" \
+AWS_REGION="auto" \
+AWS_DEFAULT_REGION="auto" \
+AWS_REQUEST_CHECKSUM_CALCULATION="when_required" \
+AWS_RESPONSE_CHECKSUM_VALIDATION="when_required" \
+aws s3 sync bi/build "s3://$EVE_MARKET_R2_BUCKET" --endpoint-url "$EVE_MARKET_R2_ENDPOINT_URL" --delete
 '''
 
 [tasks."bi:down"]

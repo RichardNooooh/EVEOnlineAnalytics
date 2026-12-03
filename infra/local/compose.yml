@@ -72,16 +72,11 @@ services:
       - local_jobs
 
   evidence:
-    image: node:22-bookworm-slim
+    image: node:24-bookworm-slim
     profiles: ["bi"]
     working_dir: /workspace
     environment:
-      EVIDENCE_VAR__CURATED_DUCKLAKE_ATTACH_PATH: ducklake:postgres:dbname=${POSTGRES_DB:-airflow} host=postgres port=5432 user=${POSTGRES_USER:-airflow} password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in infra/local/.env}
-      EVIDENCE_VAR__CURATED_DUCKLAKE_DATA_PATH: /data/datasets/ducklake
-      EVIDENCE_VAR__CURATED_DUCKLAKE_ALIAS: curated_lake
-      EVIDENCE_VAR__CURATED_DUCKLAKE_SCHEMA: curated
-      EVIDENCE_VAR__CURATED_DUCKLAKE_METADATA_SCHEMA: eve_market
-      EVIDENCE_VAR__CURATED_DUCKLAKE_OVERRIDE_DATA_PATH: "true"
+      EVE_MARKET_DATA_ROOT: /data
       npm_config_cache: /tmp/npm-cache
     command:
       - /bin/sh
@@ -100,9 +95,6 @@ services:
       - evidence-node-modules:/workspace/node_modules
       - evidence-cache:/workspace/.evidence
       - evidence-static-data:/workspace/static/data
-    depends_on:
-      postgres:
-        condition: service_healthy
     networks:
       - local_jobs
 
