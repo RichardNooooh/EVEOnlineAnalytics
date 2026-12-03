@@ -1,4 +1,4 @@
-name: curated_ducklake
+name: eve_market
 type: duckdb
 options:
   filename: ":memory:"

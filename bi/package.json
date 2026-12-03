@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "evidence dev",
-    "sources": "evidence sources",
+    "sources": "node scripts/resolve-sources.mjs",
     "build": "evidence build",
     "preview": "evidence preview"
   },
